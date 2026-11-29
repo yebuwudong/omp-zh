@@ -1839,6 +1839,35 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	//   XUs("fast", "Toggle fast service (priority tier)")
 	// The helper stores the argument in `description:t`, so wrapping inside the
 	// helper would wrap a variable rather than the literal. Wrap at the call site.
+	// Toggle status lines that interpolate an on/off word. The literal never
+	// exists whole (`Skill listing: on`), so the dictionary key cannot match it;
+	// wrap the template so the finished string resolves at runtime.
+	// Toggle status lines. Wrapping the template alone is not enough: the on/off
+	// word is produced by a ternary, so it is not part of the static text the
+	// fragment table rewrites — the row rendered `技能列表：on`. Translate the
+	// state word through the helper too.
+	// `Preview:` caption above the settings preview pane. The dictionary has the
+	// entry, but the label is passed straight into `fg("muted", …)` at three
+	// render sites, so the scan never saw it as a display literal.
+	{ name: "settings preview caption (inline)", all: true,
+	  find: 'r.push(...Ye(e.fg("muted","Preview:"),t))',
+	  replace: `r.push(...Ye(e.fg("muted",${FN}("Preview:")),t))` },
+	{ name: "settings preview caption (row)",
+	  find: 'h=m?["",n.fg("muted","Preview:"),...m]:[]',
+	  replace: `h=m?["",n.fg("muted",${FN}("Preview:")),...m]:[]` },
+	{ name: "skill listing status",
+	  find: 'getTuiAutocompleteDescription:(e)=>`Skill listing: ${lw.get(e.ctx.session.settings)?"on":"off"}`',
+	  // `__omp_i18n_t` takes a literal, so wrap each ternary branch instead of
+	  // the expression: `${t("on")}` is a literal arg, `${t(x?"on":"off")}` is not.
+	  replace: `getTuiAutocompleteDescription:(e)=>${FN_FRAG}(\`Skill listing: \${lw.get(e.ctx.session.settings)?${FN}("on"):${FN}("off")}\`)` },
+	{ name: "extended context status",
+	  find: 'if(n==="status")return`Extended context is ${oBs(e)}.`',
+	  replace: `if(n==="status")return ${FN_FRAG}(\`Extended context is \${oBs(e)}.\`)` },
+	// `oBs` returns the raw on/off word; translate at the source so every caller
+	// benefits (`__omp_i18n_t(oBs(e))` would be a non-literal argument).
+	{ name: "extended context state word",
+	  find: 'function oBs(e){return I_.get(e)?"on":"off"}',
+	  replace: `function oBs(e){return I_.get(e)?${FN}("on"):${FN}("off")}` },
 	{ name: "command descriptor: fast",
 	  find: 'XUs("fast","Toggle fast service (priority tier)")',
 	  replace: `XUs("fast",${FN}("Toggle fast service (priority tier)"))` },

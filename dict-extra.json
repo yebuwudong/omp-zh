@@ -5205,5 +5205,21 @@
   "(enable via the tui.textSizing setting on a Kitty terminal)": "（在 Kitty 终端上通过 tui.textSizing 设置启用）",
   "Empty saves to": "留空则保存到",
   "Add another provider or continue.": "添加另一个提供商，或继续。",
-  "It stops at once, without cleanup.": "会立即停止，不做清理。"
+  "It stops at once, without cleanup.": "会立即停止，不做清理。",
+  "to change": "修改",
+  "to exit search": "退出搜索",
+  "to jump tabs": "跳转标签页",
+  "to select": "选择",
+  "to confirm": "确认",
+  "to save": "保存",
+  "to toggle": "切换",
+  "to open": "打开",
+  "to filter": "筛选",
+  "to search": "搜索",
+  "to scroll": "滚动",
+  "to expand": "展开",
+  "to delete": "删除",
+  "to show all": "显示全部",
+  "to copy again": "再次复制",
+  "to copy": "复制"
 }
