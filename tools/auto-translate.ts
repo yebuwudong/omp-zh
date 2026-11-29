@@ -54,6 +54,19 @@ const MODEL_FLAG = flag("--model") ?? process.env.OMP_ZH_MODEL;
 let MODEL = MODEL_FLAG ?? "cn:deepseek-v4.1-flash";
 const GAPS_FILE = flag("--gaps") ?? GAPS_PATH;
 const BATCH = Number(flag("--batch") ?? 20);
+/**
+ * How many batches to have in flight at once.
+ *
+ * The loop below used to be strictly serial: 168 strings meant 9 batches, each
+ * waiting a full reasoning round-trip before the next one started, plus a model
+ * self-review round on top. On a reasoning model that is minutes of wall clock
+ * for work that is entirely independent per batch.
+ *
+ * Default stays modest (4) because gateways rate-limit per key and a burst of
+ * 9 concurrent reasoning calls is a good way to get 429s that look like
+ * translation failures. `--concurrency` overrides it.
+ */
+const CONCURRENCY = Math.max(1, Number(flag("--concurrency") ?? 4));
 
 // ── endpoint resolution ─────────────────────────────────────────────────────
 
@@ -137,6 +150,38 @@ const TERM_LOCKS: [RegExp, string][] = [
 /** Structural invariants every candidate must preserve. */
 const placeholderShape = (s: string): string[] => s.match(/\$\{[^}]*\}|\{[^}]*\}|<[^>]+>|%[sd]|\\n|\\t|\\u[0-9a-fA-F]{4}/g) ?? [];
 const digitShape = (s: string): string => (s.match(/\d+/g) ?? []).join(",");
+/**
+ * Are the numbers the same multiset, ignoring order?
+ *
+ * Chinese word order routinely moves a number relative to the English source —
+ * "a 5x8 grid on a 2576px canvas" becomes "2576px 画幅上的 5x8 网格", so the
+ * ordered shape differs while every number survives. Flagging that as a
+ * mismatch and refusing to install it (--accept skips digit mismatches) is a
+ * false positive that silently loses good translations.
+ *
+ * What actually matters is that no number was dropped, invented, or altered.
+ *
+ * One legitimate asymmetry: English spells out numbers that Chinese writes as
+ * digits — "zero follows gesture velocity" → "0 表示跟随手势速度". The count
+ * differs by construction, so the digit one of the pair supplies the missing
+ * numeral. Only `zero`→0 is normalised, because it is the single case that
+ * shows up in this codebase's UI copy; anything else stays a hard mismatch
+ * rather than silently accepting a paraphrase.
+ */
+const sameDigits = (a: string, b: string): boolean => {
+	const normalise = (s: string): string[] =>
+		(s.match(/\d+/g) ?? []).slice().sort();
+	const xs = normalise(a);
+	const ys = normalise(b);
+	if (xs.length === ys.length && xs.every((x, i) => x === ys[i])) return true;
+	// `zero` in the source may legitimately become a literal 0 in the target.
+	if (/\bzero\b/i.test(a) && ys.length === xs.length + 1 && xs.every(x => ys.includes(x))) {
+		const extra = [...ys];
+		for (const x of xs) extra.splice(extra.indexOf(x), 1);
+		return extra.every(x => x === "0");
+	}
+	return false;
+};
 const punctShape = (s: string): string =>
 	(s.match(/[·—–…:：()（）[\]【】|/、,，.。!！?？]/g) ?? []).join("");
 
@@ -160,7 +205,7 @@ const validate = (key: string, zh: string): string[] => {
 		const b = [...zhPh].sort().join("\u0000");
 		if (a !== b) flags.push(`placeholder mismatch: ${JSON.stringify(ph)} vs ${JSON.stringify(zhPh)}`);
 	}
-	if (digitShape(key) !== digitShape(zh)) flags.push(`digit mismatch: ${digitShape(key)} vs ${digitShape(zh)}`);
+	if (!sameDigits(key, zh)) flags.push(`digit mismatch: ${digitShape(key)} vs ${digitShape(zh)}`);
 	for (const [re, term] of TERM_LOCKS) {
 		if (re.test(key) && !zh.includes(term)) flags.push(`term lock: expected ${term}`);
 	}
@@ -373,28 +418,42 @@ const run = async (): Promise<void> => {
 	// success — a maintainer would see the run "finish" and ship nothing.
 	// Count the losses and fail loud when the whole run produced nothing.
 	let failedBatches = 0;
-	for (let i = 0; i < todo.length; i += BATCH) {
-		const batch = todo.slice(i, i + BATCH);
-		console.log(`  batch ${Math.floor(i / BATCH) + 1}/${Math.ceil(todo.length / BATCH)} (${batch.length} strings)`);
-		let out: Record<string, string>;
-		try {
-			out = await translateBatch(ep, batch);
-		} catch (e) {
-			failedBatches++;
-			console.error(`  batch failed: ${e instanceof Error ? e.message : e}`);
-			continue;
-		}
-		for (const entry of batch) {
-			const zh = out[entry.key];
-			if (typeof zh !== "string" || zh.length === 0) {
-				candidates.push({ key: entry.key, zh: "", role: entry.role, count: entry.count, flags: ["missing from response"] });
+	// Batches are independent, so run them concurrently with a bounded pool.
+	// Order is preserved by writing into a pre-sized array rather than pushing.
+	const batches: { index: number; entries: typeof todo }[] = [];
+	for (let i = 0, n = 0; i < todo.length; i += BATCH, n++) {
+		batches.push({ index: n, entries: todo.slice(i, i + BATCH) });
+	}
+	const total = batches.length;
+	const perBatch: Candidate[][] = batches.map(() => []);
+	console.log(`  ${total} batch(es), ${Math.min(CONCURRENCY, total)} in flight`);
+	let next = 0;
+	const worker = async (): Promise<void> => {
+		for (;;) {
+			const job = batches[next++];
+			if (!job) return;
+			console.log(`  batch ${job.index + 1}/${total} (${job.entries.length} strings)`);
+			let out: Record<string, string>;
+			try {
+				out = await translateBatch(ep, job.entries);
+			} catch (e) {
+				failedBatches++;
+				console.error(`  batch ${job.index + 1} failed: ${e instanceof Error ? e.message : e}`);
 				continue;
 			}
-			candidates.push({ key: entry.key, zh, role: entry.role, count: entry.count, flags: validate(entry.key, zh) });
+			for (const entry of job.entries) {
+				const zh = out[entry.key];
+				if (typeof zh !== "string" || zh.length === 0) {
+					perBatch[job.index].push({ key: entry.key, zh: "", role: entry.role, count: entry.count, flags: ["missing from response"] });
+					continue;
+				}
+				perBatch[job.index].push({ key: entry.key, zh, role: entry.role, count: entry.count, flags: validate(entry.key, zh) });
+			}
 		}
-	}
+	};
+	await Promise.all(Array.from({ length: Math.min(CONCURRENCY, total) }, worker));
+	for (const chunk of perBatch) candidates.push(...chunk);
 	if (failedBatches > 0) {
-		const total = Math.ceil(todo.length / BATCH);
 		console.error(`\n${failedBatches}/${total} 批次翻译失败（端点：${ep.baseUrl}）`);
 	}
 	if (candidates.length === 0 && todo.length > 0) {
@@ -410,38 +469,49 @@ const run = async (): Promise<void> => {
 	// same model, better context, no waiting. Skipped with --no-review.
 	if (!has("--no-review") && candidates.length > 0) {
 		console.log("\n自查：模型复核草稿…");
-		const reviewed: Candidate[] = [];
-		for (let i = 0; i < candidates.length; i += BATCH) {
-			const batch = candidates.slice(i, i + BATCH);
-			const drafts = batch.map(c => {
-				const entry = todo.find(t => t.key === c.key);
-				return { key: c.key, zh: c.zh, snippet: entry?.snippet ?? "", flags: c.flags };
-			});
-			let out: Record<string, string>;
-			try {
-				out = await reviewBatch(ep, drafts);
-			} catch (e) {
-				console.error(`  review batch failed: ${e instanceof Error ? e.message : e}`);
-				reviewed.push(...batch);
-				continue;
-			}
-			for (const c of batch) {
-				const fixed = out[c.key];
-				if (typeof fixed !== "string" || fixed.length === 0) {
-					reviewed.push(c);
+		// Same bounded-concurrency treatment as the translate pass: review is
+		// per-batch independent and was the other half of the wall clock.
+		const reviewBatches: { index: number; batch: Candidate[] }[] = [];
+		for (let i = 0, n = 0; i < candidates.length; i += BATCH, n++) {
+			reviewBatches.push({ index: n, batch: candidates.slice(i, i + BATCH) });
+		}
+		const reviewedPerBatch: Candidate[][] = reviewBatches.map(() => []);
+		let rNext = 0;
+		const reviewWorker = async (): Promise<void> => {
+			for (;;) {
+				const job = reviewBatches[rNext++];
+				if (!job) return;
+				const drafts = job.batch.map(c => {
+					const entry = todo.find(t => t.key === c.key);
+					return { key: c.key, zh: c.zh, snippet: entry?.snippet ?? "", flags: c.flags };
+				});
+				let out: Record<string, string>;
+				try {
+					out = await reviewBatch(ep, drafts);
+				} catch (e) {
+					console.error(`  review batch ${job.index + 1} failed: ${e instanceof Error ? e.message : e}`);
+					reviewedPerBatch[job.index].push(...job.batch);
 					continue;
 				}
-				if (fixed !== c.zh) {
-					console.log(`  修订 ${JSON.stringify(c.key)}`);
-					console.log(`    旧 ${JSON.stringify(c.zh)}`);
-					console.log(`    新 ${JSON.stringify(fixed)}`);
+				for (const c of job.batch) {
+					const fixed = out[c.key];
+					if (typeof fixed !== "string" || fixed.length === 0) {
+						reviewedPerBatch[job.index].push(c);
+						continue;
+					}
+					if (fixed !== c.zh) {
+						console.log(`  修订 ${JSON.stringify(c.key)}`);
+						console.log(`    旧 ${JSON.stringify(c.zh)}`);
+						console.log(`    新 ${JSON.stringify(fixed)}`);
+					}
+					// Re-validate the revised text: a "fix" that breaks a
+					// placeholder must not enter the dictionary.
+					reviewedPerBatch[job.index].push({ ...c, zh: fixed, flags: validate(c.key, fixed) });
 				}
-				// Re-validate the revised text: a "fix" that breaks a
-				// placeholder must not enter the dictionary.
-				reviewed.push({ ...c, zh: fixed, flags: validate(c.key, fixed) });
 			}
-		}
-		candidates = reviewed;
+		};
+		await Promise.all(Array.from({ length: Math.min(CONCURRENCY, reviewBatches.length) }, reviewWorker));
+		candidates = reviewedPerBatch.flat();
 	}
 
 	await Bun.write(CANDIDATES_PATH, JSON.stringify({ generatedAt: new Date().toISOString(), model: MODEL, candidates }, null, 2));

@@ -119,9 +119,46 @@ const MODEL_FACING_SIBLINGS: Record<string, true> = {
 };
 
 /** Skip strings that are code, flags, paths, or placeholders rather than prose. */
-const NON_PROSE = /[\\\n\t\r]|\{\{|\}\}|\$\{|%\d|%s|:\/\/|[{}=;`~|<>]|^--|^- |^\/|^@|^[A-Z_]{3,}$/;
+/**
+ * Shapes that are definitely not UI copy.
+ *
+ * Deliberately narrow. It used to exclude any string containing `=`, `;`, `<`
+ * or `>`, on the theory that those belong to code. In practice UI prose cites
+ * flags and settings constantly — "no time limit unless --max-time is set",
+ * "skipped when a --config overlay would change that frame" — and those
+ * descriptions were dropped from the gap list entirely. That is the worst kind
+ * of miss: `extract-gaps` reported "0 untranslated", the dictionary looked
+ * complete, and the English still reached `--help`.
+ *
+ * So the test is now about *structure*, not punctuation:
+ *   - raw control characters, newlines, tabs
+ *   - placeholder syntax ({{x}}, ${x}, %s, %d)
+ *   - a URL scheme
+ *   - a leading `-`/`/`/`@` (the whole string is a flag or path)
+ *   - a single SCREAMING_CONSTANT
+ *   - code punctuation that never appears in prose when dense: `=>`, `&&`,
+ *     `||`, `!==`, a JSON-ish `{"` or `":[`
+ *
+ * A lone `=` or `;` inside a sentence is allowed through; the role classifier
+ * and the model-facing guards downstream still decide whether it is copy.
+ */
+const NON_PROSE =
+	/[\\\n\t\r]|\{\{|\}\}|\$\{|%\d|%s|:\/\/|=>|&&|\|\||===|!==|^--|^- |^\/|^@|^[A-Z_]{3,}$|\{"|":\[/;
 /** Prose test: has a space or looks like a sentence. */
 const PROSE_LIKE = /[\s]|^[A-Z][a-z]{3,}[.!?…]?$/;
+/**
+ * Type signatures, token counts and literal snippets are documentation for
+ * developers, not UI copy — a translator can only mangle them.
+ *
+ * Loosening `NON_PROSE` (so descriptions citing `--flag names` survive) also
+ * let these through. They are cheap to filter structurally:
+ *   `string | null`, `string > 0`        type expressions
+ *   `~500 tokens`, `~12.5K tokens`      unit quantities
+ *   `<file path>`                        angle-bracket placeholder
+ *   `name=value; name=value; ...`       usage grammar
+ *   `{'@scope/pkg': '^1.2.0', ...}`     a literal object/JSON snippet
+ */
+const NON_COPY = /^(?:~?[\d.]+\s*[KM]?\s*(?:tokens?|cells?|px|ms|s|B|KB|MB)|<[a-z][^>]*>|^[\w"\']+(?:\s*[|>]\s*[\w"'~\[\]]+)+$|\{[\s\S]*\}|[\w.{{}}]+=[^\s]+(?:;\s*[\w."]+=[^\s]+)*(?:\s*\.\.\.)?)$/i;
 
 interface Gap {
 	value: string;
@@ -171,7 +208,7 @@ const visit = (node: AstNode, parents: AstNode[]): void => {
 		// Control sequences (ANSI styling) are not copy: they must never enter
 		// the gap list, or the translator would "translate" escape codes.
 		if (dict[value] === undefined && !/[\u001b\x00-\x08\x0e-\x1f]/.test(value) &&
-			/[A-Za-z]{2,}/.test(value) && !NON_PROSE.test(value) && PROSE_LIKE.test(value) && value.length >= 4) {
+			/[A-Za-z]{2,}/.test(value) && !NON_PROSE.test(value) && !NON_COPY.test(value.trim()) && PROSE_LIKE.test(value) && value.length >= 4) {
 			const { role, via } = classify(node, parents);
 			if (role !== "skip") {
 				const prev = gaps.get(value);
