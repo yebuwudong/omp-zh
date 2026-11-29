@@ -1424,7 +1424,11 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	{ name: "setup sign-in subtitle", find: "`Sign in to one or more providers. Press ${wt(\"tui.select.cancel\")} when you're done.`", replace: ` ${FN}("Sign in to one or more providers. Press {{key}} when you're done.").replace("{{key}}",wt("tui.select.cancel"))`,
 	  // v19.2.0: 取消键文案改由 Bh(Jo("tui.select.cancel","escape")) 动态渲染。
 	  alts: [{ find: "get subtitle(){return`Sign in to one or more providers. Press ${Bh(Jo(\"tui.select.cancel\",\"escape\"))} when you're done.`}",
-	    replace: `get subtitle(){return ${FN}("Sign in to one or more providers. Press {{key}} when you're done.").replace("{{key}}",Bh(Jo("tui.select.cancel","escape")))}` }] },
+	    replace: `get subtitle(){return ${FN}("Sign in to one or more providers. Press {{key}} when you're done.").replace("{{key}}",Bh(Jo("tui.select.cancel","escape")))}` },
+	    // v19.3.0: 键名解析再收一层，Bh(Jo(...)) → BDa()（内部统一算
+	    // keymap 与 ascii/preset 两种写法）。模板前缀不变，{{key}} 现场求值。
+	    { find: "`Sign in to one or more providers. Press ${BDa()} when you're done.`",
+	      replace: ` ${FN}("Sign in to one or more providers. Press {{key}} when you're done.").replace("{{key}}",BDa())` }] },
 	{ name: "setup progress", find: '`Setup step ${this.#n+1} of ${this.scenes.length}`', replace: ` ${FN}("Setup step {{current}} of {{total}}").replace("{{current}}",String(this.#n+1)).replace("{{total}}",String(this.scenes.length))`, all: true,
 	  // v18.18: 进度行改由渲染器 #v(e,t) 用局部变量拼接（私有字段不复存在）。
 	  alts: [{ find: '`Setup step ${s+1} of ${o.length}`',
@@ -1561,7 +1565,11 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	  // v19.2.0: renderFooter 被 UKi(e,t,n)（paintPickerFooter）取代，
 	  // 提示条文案在 typeof s==="string" 分支渲染。
 	  alts: [{ find: 'function UKi(e,t,n){let r=e.props(),o=hT(e),i=[],s=o.hint===void 0?FKi(r.actions):o.hint;if(s!==null&&yTe(s).length>0){let a=typeof s==="string"?t.style("muted",s):Un(t,s);',
-	    replace: `function UKi(e,t,n){let r=e.props(),o=hT(e),i=[],s=o.hint===void 0?FKi(r.actions):o.hint;if(s!==null&&yTe(s).length>0){let a=typeof s==="string"?t.style("muted",${FN_FRAG}(s)):Un(t,s);` }] },
+	    replace: `function UKi(e,t,n){let r=e.props(),o=hT(e),i=[],s=o.hint===void 0?FKi(r.actions):o.hint;if(s!==null&&yTe(s).length>0){let a=typeof s==="string"?t.style("muted",${FN_FRAG}(s)):Un(t,s);` },
+	    // v19.3.0: UKi 重构为 DSs(e,t,n)，hint 判定辅助同步改名
+	    // （hT→XT、FKi→LSs、yTe→oEe），字符串分支落点仍是 t.style("muted",s)。
+	    { find: 'function DSs(e,t,n){let r=e.props(),o=XT(e),i=[],s=o.hint===void 0?LSs(t,r.actions):o.hint;if(s!==null&&oEe(s).length>0){let a=typeof s==="string"?t.style("muted",s):Un(t,s);',
+	      replace: `function DSs(e,t,n){let r=e.props(),o=XT(e),i=[],s=o.hint===void 0?LSs(t,r.actions):o.hint;if(s!==null&&oEe(s).length>0){let a=typeof s==="string"?t.style("muted",${FN_FRAG}(s)):Un(t,s);` }] },
 		// 滚动型面板的页脚不经 renderFooter，而是自己拼好再 setText：
 		//   holdFocus(){this.#o=`<esc> to close`}
 		//   let s=`<PgUp>/<PgDn> scroll · `
@@ -1623,7 +1631,11 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 		    replace: `showWarning(e,t){let n=ure.line("warning",${FN_FRAG}(e));` },
 		    // v19.2.0: 警告行改由 Ws(pvo,{tone:"warning",message:e}) 渲染。
 		    { find: 'showWarning(e,t){let n=()=>Ws(pvo,{tone:"warning",message:e});this.#c(t?.hideWithToolActivity?()=>Ws(YPe,{visible:()=>!this.ctx.hideToolActivity,children:n()}):n)}',
-		      replace: `showWarning(e,t){e=${FN_FRAG}(e);let n=()=>Ws(pvo,{tone:"warning",message:e});this.#c(t?.hideWithToolActivity?()=>Ws(YPe,{visible:()=>!this.ctx.hideToolActivity,children:n()}):n)}` }] },
+		      replace: `showWarning(e,t){e=${FN_FRAG}(e);let n=()=>Ws(pvo,{tone:"warning",message:e});this.#c(t?.hideWithToolActivity?()=>Ws(YPe,{visible:()=>!this.ctx.hideToolActivity,children:n()}):n)}` },
+	    // v19.3.0: JSX 组件渲染（Ms→E、Oyo→Oyo，此处只换出口名不动结构）。
+	    // `Warning: ` 前缀由组件内 xba[tone] 拼，故只包消息本体。
+	    { find: 'showWarning(e,t){let n=()=>Ms(Oyo,{tone:"warning",message:e});',
+	      replace: `showWarning(e,t){let n=()=>Ms(Oyo,{tone:"warning",message:${FN_FRAG}(e)});` }] },
 { name: "agent hub tabs", find: "`${e(\"agents\",\"1 Agents\")}${b.fg(\"dim\",b.sep.dot)}${e(\"activity\",\"2 Activity\")}`", replace: ` ${FN_FRAG}(\`\${e(\"agents\",\"1 Agents\")}\${b.fg(\"dim\",b.sep.dot)}\${e(\"activity\",\"2 Activity\")}\`)`,
 	  // v19.2.0: 页签渲染函数 g7d 改用 e.dimSep 分隔。
 	  alts: [{ find: 'return`${r("agents","1 Agents")}${e.dimSep}${r("activity","2 Activity")}`',
@@ -1631,7 +1643,10 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 { name: "settings hint bar", find: "c.push(hs(b.fg(\"dim\",this.#y()),e))", replace: `c.push(hs(b.fg(\"dim\",${FN_FRAG}(this.#y())),e))`,
 	  // v19.2.0: 底部提示条改由 xjc(r,o,w) 拼好后经 Uwt 渲染。
 	  alts: [{ find: '_.push(Uwt(n,n.fg("dim",xjc(r,o,w)),i)),_.push(eIr(n,i,n.symbols.box.bottomLeft,n.symbols.box.bottomRight))',
-	    replace: `_.push(Uwt(n,n.fg("dim",${FN_FRAG}(xjc(r,o,w))),i)),_.push(eIr(n,i,n.symbols.box.bottomLeft,n.symbols.box.bottomRight))` }] },
+	    replace: `_.push(Uwt(n,n.fg("dim",${FN_FRAG}(xjc(r,o,w))),i)),_.push(eIr(n,i,n.symbols.box.bottomLeft,n.symbols.box.bottomRight))` },
+	    // v19.3.0: 拼装函数 xjc→ymd，渲染函数 Uwt→x_t，边框 eIr→_zr。
+	    { find: 'C.push(x_t(n,n.fg("dim",ymd(n,r,o,S)),i)),C.push(_zr(n,i,n.symbols.box.bottomLeft,n.symbols.box.bottomRight))',
+	      replace: `C.push(x_t(n,n.fg("dim",${FN_FRAG}(ymd(n,r,o,S))),i)),C.push(_zr(n,i,n.symbols.box.bottomLeft,n.symbols.box.bottomRight))` }] },
 { name: "tool activity hidden status", find: "`Tool activity is hidden \\u2014 show it with ${t} before expanding`", replace: `${FN_FRAG}(\`Tool activity is hidden \\u2014 show it with \${t} before expanding\`)` },
 { name: "autocomplete description resolver", find: "function KJr(e){if(\"getAutocompleteDescription\"in e&&typeof e.getAutocompleteDescription===\"function\")return e.getAutocompleteDescription()??e.description??\"\";return e.description??\"\"}", replace: `function KJr(e){var d;if(\"getAutocompleteDescription\"in e&&typeof e.getAutocompleteDescription===\"function\")d=e.getAutocompleteDescription()??e.description??\"\";else d=e.description??\"\";return ${FN_FRAG}(d)}` },
 		// Keyboard Shortcuts panel: the markdown table is built by joining rows; wrap
@@ -1685,8 +1700,12 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	// (`GD(e,"Agent Hub",w)`); the wildcard matcher absorbs the rename, the
 	// finds below track the call shape.
 	{ name: "agent hub table title", find: 'GD(e,"Agent Hub",o.left?.width??0)', replace: `GD(e,${FN}("Agent Hub"),o.left?.width??0)` },
-	{ name: "models table title", find: 'new UPe("Models",', replace: `new UPe(${FN}("Models"),` },
-	{ name: "agents table title", find: 'new UPe("Agents",', replace: `new UPe(${FN}("Agents"),` },
+	{ name: "models table title", find: 'new UPe("Models",', replace: `new UPe(${FN}("Models"),`,
+	  // v19.3.0: 表格标题从构造参数挪进 class 字段（label="Models"）。
+	  alts: [{ find: 'class kbo{id="models";label="Models";', replace: `class kbo{id="models";label=${FN}("Models");` }] },
+	{ name: "agents table title", find: 'new UPe("Agents",', replace: `new UPe(${FN}("Agents"),`,
+	  // v19.3.0: 同 models，改成 class 字段。
+	  alts: [{ find: 'class hbo{id="agents";label="Agents";', replace: `class hbo{id="agents";label=${FN}("Agents");` }] },
 	// Panel titles passed to `OverlayPanel` via `super(...)`.
 	// v18.8: super() 第二参数新增 role id（omp.overlay.*），按新形态补 alts。
 	// v19.2.0: 上游删除了「Queue Mode」浮层（队列改为 HUD 的 Steering / After yield
