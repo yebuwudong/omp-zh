@@ -81,6 +81,9 @@ test)
 	echo "--- 面板覆盖率门禁（设置面板 + 斜杠命令）---"
 	bun tools/check-panel-coverage.ts
 	echo
+	echo "--- 数据安全门禁（SQL / URL / 路径 / 环境变量）---"
+	bun tools/check-data-safety.ts
+	echo
 	echo "--- OMP_ZH=0 回退检查 ---"
 	OMP_ZH=0 bun tools/test-value-labels.ts
 	OMP_ZH=0 bun tools/test-anchors.ts

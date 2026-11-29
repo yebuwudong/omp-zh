@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { linkLaunchers, windowsShim } from "./launchers";
 import { renameTokens, resolveAnchorSpellings } from "./loose-anchor";
 import { planSink, planToneTable } from "./semantic-anchor";
+import { looksLikeSql } from "./sql-guard";
 
 const tempDirs: string[] = [];
 const tempDir = async () => {
@@ -144,5 +145,45 @@ const TONES={warning:"Warning",error:"Error"};`;
 		if (!plan.ok) return;
 		expect(plan.rewrites).toHaveLength(1);
 		expect(plan.rewrites[0].replace).toBe('{warning:__f("Warning"),error:__f("Error")}');
+	});
+});
+
+describe("sql guard", () => {
+	// The exact string that crashed every start of omp: a template wrapped by the
+	// fragment pass, whose `provider` column was then translated to 提供商.
+	const incident = "INSERT INTO auth_credentials (provider, credential_type, data, salt, identity_key, created_at";
+	const cases: [string, boolean][] = [
+		[incident, true],
+		["SELECT id, provider, credential_type FROM auth_credentials WHERE disabled_cause IS NULL", true],
+		["\n\t\t\tCREATE TABLE IF NOT EXISTS auth_credentials (\n\t\t\t\tprovider TEXT NOT NULL", true],
+		["CREATE TEMP TRIGGER IF NOT EXISTS auth_local_change_revision_${e}", true],
+		["WITH wanted(id) AS (SELECT value FROM json_each(?))", true],
+		["NOT EXISTS (SELECT 1 FROM working_memory w WHERE w.id = ?)", true],
+		["ALTER TABLE auth_credentials RENAME TO auth_credentials_v0", true],
+		["DELETE FROM usage_history WHERE recorded_at < ?", true],
+		// UI copy that must NOT be treated as SQL.
+		["Select", false],
+		["Select a model before pinning a provider account.", false],
+		["Select the edit tool variant (replace, patch, hashline, or apply_patch)", false],
+		["Generate a brief LLM recap of where things stand after the terminal", false],
+		["Wait For Usage Reset", false],
+		["Connected to MCP servers: magpie", false],
+		// Interpolated shapes: the identifiers are `${…}`, so the concrete-name
+		// patterns cannot fire. These are what actually leaked through and got
+		// wrapped — nine statements whose table/column names were interpolated.
+		["SELECT COUNT(*) AS count FROM ${e}", true],
+		["SELECT coalesce(max(idx) + 1, 0) AS next FROM ${t}", true],
+		["SELECT rowid AS salvage_rowid, ${n} FROM ${t} WHERE rowid > ?", true],
+		["SELECT DISTINCT session_file FROM ${n}", true],
+	];
+
+	test("detects statements and fragments", () => {
+		for (const [text, want] of cases) {
+			expect(looksLikeSql(text)).toBe(want);
+		}
+	});
+
+	test("the incident string is refused", () => {
+		expect(looksLikeSql(incident)).toBe(true);
 	});
 });

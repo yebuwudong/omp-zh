@@ -1112,6 +1112,10 @@ const DATA_PROPS: Record<string, true> = {
  */
 const RISKY_TEXT = /[\\\n\t\r]|\{\{|\}\}|\$\{|%\d|%s|:\/\/|[{}=;`]|^#|^--|^- /;
 
+/* SQL detection lives in tools/sql-guard.ts so the patcher and the safety gate
+ * share one definition (see that file for the incident it prevents). */
+import { looksLikeSql } from "./tools/sql-guard";
+
 /**
  * JavaScript prototype property names. A plain `dict["__proto__"]` returns
  * `Object.prototype` instead of `undefined`, so the usual `!== undefined`
@@ -2215,6 +2219,17 @@ const scanBundle = (code: string, dict: Record<string, string>): ScanOutcome => 
 			const quasis = (node.quasis ?? []) as { value?: { raw?: string; cooked?: string } }[];
 			const text = quasis.map(q => String(q.value?.cooked ?? q.value?.raw ?? "")).join("");
 			const hasExpr = ((node.expressions ?? []) as AstNode[]).length > 0;
+			// SQL is never copy: wrapping it rewrites column names and crashes the
+			// database layer (see tools/sql-guard.ts).
+			//
+			// Test the *source* slice, not `text`: `text` is the quasis joined
+			// together, which drops every `${…}` interpolation. In
+			//   `SELECT ${cols} FROM message_rollup WHERE …`
+			// joining leaves `SELECT  FROM message_rollup`, no longer matching the
+			// `SELECT <cols> FROM <table>` shape — so 12 statements slipped through
+			// and the guard looked like it was working.
+			const sourceSlice = code.slice(node.start, node.end ?? node.start);
+			if (looksLikeSql(text) || looksLikeSql(sourceSlice)) return;
 			if (text.length >= 12 && !/[\u4e00-\u9fff]/.test(text) &&
 				/[A-Za-z]{3,}[^A-Za-z]*[A-Za-z]{3,}/.test(text.replace(/\\x[0-9a-fA-F]{2}/g, " "))) {
 				const { role } = classifyLiteral(node, parents);
@@ -2331,6 +2346,12 @@ const decideAll = (occurrences: Map<string, Occurrence[]>, dict: Record<string, 
 		// Risky-shaped keys (mustache {{}}, code fragments, embedded flags) may
 		// still translate when every occurrence is a direct display position —
 		// the guard moves from scan-time (per key) to decision-time (per role).
+		// A SQL statement reaching the dictionary would rewrite identifiers
+		// (`provider` → `提供商`) and break every query that uses it.
+		if (looksLikeSql(key)) {
+			verdicts.push({ key, zh, reason: "banned:sql", translate: [], skipped: occs });
+			continue;
+		}
 		const riskyText = RISKY_TEXT.test(key);
 		const lowerToken = !phrase && key === key.toLowerCase() && /^[a-z][a-z0-9]*$/.test(key);
 		if (lowerToken) {
