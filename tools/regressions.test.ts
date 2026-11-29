@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { linkLaunchers, windowsShim } from "./launchers";
 import { renameTokens, resolveAnchorSpellings } from "./loose-anchor";
+import { planSink, planToneTable } from "./semantic-anchor";
 
 const tempDirs: string[] = [];
 const tempDir = async () => {
@@ -97,4 +98,51 @@ test("doctor inspects a missing binary sidecar without creating a runtime or lau
 	expect(proc.stderr.toString()).toBe("");
 	// Bun itself may create its transpiler cache under .bun in the test home.
 	expect((await fs.readdir(home)).filter(name => name !== ".bun")).toEqual([]);
+});
+
+describe("semantic anchors", () => {
+	// The three shapes upstream actually ships side by side: the real renderer,
+	// a bare pass-through, and a pass-through that resets UI state first.
+	const code = `
+class A{
+  showError(e){this.#u(()=>Ms(Notice,{tone:"error",message:e}))}
+  showError(e){this.reset();this.#ct.showError(e)}
+  showWarning(e,t){let n=()=>Ms(Notice,{tone:"warning",message:e});this.#u(t?wrap(n):n)}
+  showWarning(e,t){this.#ct.showWarning(e,t)}
+  showStatus(e,t){this.chat.push(e)}
+  showStatus(e,t){this.#ct.showStatus(e,t)}
+}
+const TONES={warning:"Warning",error:"Error"};`;
+
+	test("picks the rendering body, not the forwarding shell", () => {
+		for (const name of ["showError", "showWarning", "showStatus"]) {
+			const plan = planSink(code, { methods: [name], param: 0, wrap: "__f" });
+			expect(plan.ok).toBe(true);
+			if (!plan.ok) continue;
+			expect(plan.rewrites).toHaveLength(1);
+			expect(plan.rewrites[0].insert).toBe("e=__f(e);");
+		}
+	});
+
+	test("survives a full body rewrite (the 19.3 class of breakage)", () => {
+		// Every identifier and helper renamed, message now positional, method
+		// hoisted into an object literal: nothing text anchors could match.
+		const rewritten = `const api={showWarning(msg,o){const z=()=>jsx(N,{tone:"warning",message:msg});this.emit(o?.h?z():z)},showError(r){this.emit(new N("error",r))}}`;
+		expect(planSink(rewritten, { methods: ["showWarning"], param: 0, wrap: "__f" }))
+			.toEqual({ ok: true, rewrites: [{ method: "showWarning", start: expect.any(Number), end: expect.any(Number), insert: "msg=__f(msg);" }] });
+	});
+
+	test("fails loudly instead of silently skipping a missing method", () => {
+		const plan = planSink("class A{other(e){return e}}", { methods: ["showWarning"], param: 0, wrap: "__f" });
+		expect(plan.ok).toBe(false);
+		if (!plan.ok) expect(plan.error).toContain("method not found");
+	});
+
+	test("wraps the tone table's labels and leaves keys alone", () => {
+		const plan = planToneTable(code, { entries: { warning: "Warning", error: "Error" } }, "__f");
+		expect(plan.ok).toBe(true);
+		if (!plan.ok) return;
+		expect(plan.rewrites).toHaveLength(1);
+		expect(plan.rewrites[0].replace).toBe('{warning:__f("Warning"),error:__f("Error")}');
+	});
 });

@@ -49,6 +49,7 @@ import { existsSync, readdirSync, realpathSync } from "node:fs";
 import * as os from "node:os";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { planSink, planToneTable } from "./tools/semantic-anchor";
 import { locateTemplates } from "./tools/patch-templates";
 import { linkLaunchers } from "./tools/launchers";
 
@@ -1779,6 +1780,65 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	},
 ];
 
+/**
+ * Semantic anchors — resolved by AST role instead of by bundle text.
+ *
+ * The text anchors above each pin one *spelling* of a call site, so every
+ * upstream refactor costs a new `alts` entry. These name the thing we actually
+ * depend on and let the AST find it:
+ *
+ *   sink       wrap parameter #N of the method that really renders a notice,
+ *              skipping the thin forwarding shells upstream keeps beside it.
+ *   tone table wrap the tone→label strings a notice component looks its
+ *              prefix up in.
+ *
+ * Being AST-based they survive renames, reordering, inlining into class
+ * fields, and helper reshuffles — the three failure modes that broke
+ * 18.18.1, 18.18.8 and 19.3.0 (see tools/semantic-anchor.ts for the history).
+ * They are tried *before* the text spellings; whichever resolves first wins, so
+ * an old release that only matches its text anchor keeps working.
+ */
+interface SinkAnchor {
+	kind: "sink";
+	name: string;
+	/** Method names to resolve; each must land on exactly one real body. */
+	methods: readonly string[];
+	/** Index of the parameter carrying the user-visible message. */
+	param: number;
+	/**
+	 * Text anchors this entry supersedes when it resolves. Listed so a release
+	 * where the semantic form applies does not *also* apply the old spelling
+	 * (which would double-wrap and push the key through the translator twice).
+	 */
+	supersedes?: readonly string[];
+}
+
+interface ToneTableAnchor {
+	kind: "tone-table";
+	name: string;
+	entries: Readonly<Record<string, string>>;
+	supersedes?: readonly string[];
+}
+
+type SemanticAnchor = SinkAnchor | ToneTableAnchor;
+
+const SEMANTIC_ANCHORS: readonly SemanticAnchor[] = [
+	// Every notice (error / warning / status) goes through a per-tone renderer
+	// whose first parameter is the message. Wrapping it there catches all
+	// dynamic templates at once — including ones upstream adds later.
+	{ kind: "sink", name: "semantic: error sink", methods: ["showError"], param: 0,
+	  supersedes: ["error sink"] },
+	{ kind: "sink", name: "semantic: warning sink", methods: ["showWarning"], param: 0,
+	  supersedes: ["warning sink"] },
+	{ kind: "sink", name: "semantic: status sink", methods: ["showStatus"], param: 0,
+	  supersedes: ["status sink"] },
+	// The `Warning: `/`Error: ` prefixes the notice component renders come from
+	// this table, not from the message — translating it covers the prefix even
+	// when the sink anchor moves.
+	{ kind: "tone-table", name: "semantic: notice tone table",
+	  entries: { warning: "Warning", error: "Error" } },
+];
+
 // ── role classification ─────────────────────────────────────────────────────
 
 type Role =
@@ -2444,7 +2504,47 @@ const planAnchors = (code: string, occurrences: Map<string, Occurrence[]>, verdi
 	const RESCUE_SAFE = (role: string): boolean =>
 		DIRECT_ROLES[role] === true || role === "arrayElem" || role === "other" ||
 		role === "groupKey" || role === "groupArrayElem";
+
+	// Semantic anchors resolve by AST role, so they come first: when one lands,
+	// the text spellings it supersedes are skipped entirely (applying both would
+	// wrap the same argument twice and push the key through the translator
+	// twice, which the verify pass rejects as a bad arg). A release where the
+	// semantic form does not apply falls through to the text chain below, which
+	// is how every already-supported version keeps working.
+	const semanticSuperseded = new Set<string>();
+	for (const semantic of SEMANTIC_ANCHORS) {
+		const planned = semantic.kind === "sink"
+			? planSink(code, { methods: semantic.methods, param: semantic.param, wrap: FN_FRAG })
+			: planToneTable(code, { entries: semantic.entries }, FN_FRAG);
+		if (!planned.ok) {
+			console.warn(`semantic anchor skipped: ${semantic.name} (${planned.error})`);
+			continue;
+		}
+		for (const r of planned.rewrites) {
+			// A sink insertion is zero-width: `start === end` and the text lives in
+			// `insert`. The tone table replaces a whole object literal.
+			const insert = "insert" in r ? r.insert : r.replace;
+			anchorOps.push({
+				start: r.start, end: r.end, wrap: null, kind: "anchor",
+				name: semantic.name, replace: insert,
+			});
+		}
+		if ("method" in (planned.rewrites[0] ?? {})) {
+			const methods = planned.rewrites.map(r => (r as { method: string }).method);
+			console.log(`semantic anchor: ${semantic.name} → ${methods.join(", ")}`);
+		} else {
+			console.log(`semantic anchor: ${semantic.name} (${planned.rewrites.length} site)`);
+		}
+		for (const name of semantic.supersedes ?? []) semanticSuperseded.add(name);
+		adapted.push({ name: semantic.name, detail: "semantic" });
+	}
+
 	for (const patch of ANCHOR_PATCHES) {
+		if (semanticSuperseded.has(patch.name)) {
+			console.log(`anchor superseded by semantic form: ${patch.name}`);
+			obsoleteAnchors.push(patch.name);
+			continue;
+		}
 		const hits = resolveAnchor(code, patch);
 		if (hits.length === 0) {
 			// A missing span is not always a regression: upstream may have
