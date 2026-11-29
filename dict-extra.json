@@ -5228,5 +5228,7 @@
   "Connect to MCP servers": "连接 MCP 服务",
   "unicode": "Unicode",
   "nerd": "Nerd 字体",
-  "ascii": "ASCII"
+  "ascii": "ASCII",
+  "Capture mouse clicks in the main session so live subagent cards and HUD rows focus on click, with a hover highlight on the target, and clicks on extension-owned links reach their extension (the link-hint key picks them without the mouse). Native text selection becomes ": "在主会话中捕获鼠标点击，使实时子代理卡片和 HUD 行可点击聚焦，并在目标上显示悬停高亮；点击扩展自有的链接会交给对应扩展处理（也可用链接提示键不使用鼠标选取）。开启时，原生文本选择变为 ",
+  "+drag while on, and in inline mode mouse capture stops native wheel scrolling \\u2014 the terminal reports wheel ticks to omp instead \\u2014 so scroll with the terminal's keyboard scrollback keys, or turn this off": "+拖拽；在内联模式下，鼠标捕获会阻止原生滚轮滚动——终端改为把滚轮事件上报给 omp——请使用终端的键盘滚动历史键，或关闭此选项"
 }

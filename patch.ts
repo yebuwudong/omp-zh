@@ -1846,6 +1846,14 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	// word is produced by a ternary, so it is not part of the static text the
 	// fragment table rewrites — the row rendered `技能列表：on`. Translate the
 	// state word through the helper too.
+	// Settings detail pane: the description and preview rows are printed straight
+	// from the item (`e.fg("muted", n.description)`), so a `get description()`
+	// that the scan already wrapped in `__omp_i18n_f` is re-read as plain text
+	// here and rendered untranslated. Translate at this renderer instead.
+	{ name: "settings detail description",
+	  find: 'e.fg("accent",n.label)),t)),n.description)r.push(""),r.push(...Ye(e.fg("muted",n.description),t))',
+	  replace: `e.fg("accent",n.label)),t)),n.description)r.push(""),r.push(...Ye(e.fg("muted",${FN_FRAG}(n.description)),t))` },
+
 	// History-panel footer: `iQd` returns [keybinding, label] pairs and only
 	// `delete at end` was wrapped, so the row rendered
 	// "↑/↓ navigate · ⏎ select · ⌫ 末尾删除 · Esc cancel".
