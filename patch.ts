@@ -1069,6 +1069,14 @@ const DISPLAY_KEYS: Record<string, true> = {
 	subtitle: true, helpText: true, emptyText: true, tooltip: true, about: true, notice: true,
 	caption: true, detail: true, warning: true, heading: true, message: true, text: true,
 	selectorText: true, tips: true, footer: true, header: true,
+	// Keyboard-shortcut panel rows: `{keys:[…], action:"Move by word"}`.
+	// `action` was absent, so the whole panel rendered from untranslated
+	// literals even though every phrase had a dictionary entry.
+	action: true,
+	// Command/tool documentation strings that reach the `/` menu.
+	doc: true,
+	// Descriptive leads and empty-state text.
+	lead: true, empty: true, contextNote: true, note: true, head: true,
 	// Capability/feature summaries (`{debug:{summary:"Debug a running process
 	// over DAP"}}`). These reach `omp --help` verbatim but had no display key,
 	// so the classifier marked them `skip` and they stayed English while every
@@ -1790,6 +1798,23 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 		alts: [{ find: 'if(e.cycle)t+=` ${e.cycle.join(" ")}`;return t.replaceAll("\\t","   ").replace(/[\\r\\n]+/g," ").replace(/\\s+/g," ").trim()}',
 		  replace: `if(e.cycle)t+=\` \${e.cycle.join(" ")}\`;if(e.valueLabels)t+=\` \${Object.values(e.valueLabels).join(" ")}\`;return t.replaceAll("\\t","   ").replace(/[\\r\\n]+/g," ").replace(/\\s+/g," ").trim()}` }],
 	},
+	// Keyboard-shortcuts panel section titles.
+	//
+	// `title:"Navigation"` / `"Editing"` / `"Other"` sit in `propDisplay`, but the
+	// same strings also appear as protocol discriminants elsewhere in the bundle
+	// (`s.type==="Navigation"`), and one banning occurrence disqualifies the key
+	// wholesale — so the panel titles stayed English while the dictionary had
+	// every translation. Anchor the exact panel shape instead of the bare key.
+	{ name: "keyboard shortcuts panel titles", all: true,
+	  find: 'return[{title:"Navigation",rows:[{keys:[',
+	  replace: `return[{title:${FN}("Navigation"),rows:[{keys:[` },
+	{ name: "keyboard shortcuts editing title",
+	  find: 'action:"End of line"}]},{title:"Editing",rows:',
+	  replace: `action:"End of line"}]},{title:${FN}("Editing"),rows:` },
+	{ name: "keyboard shortcuts other title",
+	  find: 'action:"Copy whole prompt"}]},{title:"Other",rows:[{keys:[',
+	  replace: `action:"Copy whole prompt"}]},{title:${FN}("Other"),rows:[{keys:[` },
+
 ];
 
 /**
@@ -1903,6 +1928,29 @@ const classifyLiteral = (node: AstNode, parents: AstNode[]): Classified => {
 			if (isArg && (MUTATE_CALLS[calleeName] || MUTATE_CALLS[nameOf(callee)])) return { role: "mutate", via: "call:" + calleeName };
 			if (isArg && DATA_CALLS[calleeName]) return { role: "dataValue", via: "call:" + calleeName };
 			if (isArg && STYLE_CALLS[calleeName]) return { role: "styleCall", via: "style:" + calleeName };
+			// Positional setting descriptors: `oxt("codexResets.autoRedeem5h",
+			// "Codex Auto-Redeem Saved Resets (5h)", "Spend saved …")`. These
+			// build settings rows without any object literal, so the display-key
+			// classifier never sees them and the labels stayed English. Recognise
+			// the *shape* — id-shaped first argument, prose second/third — rather
+			// than hard-coding `oxt`, because the helper is renamed per release
+			// (`_o`, `A`, `KF`, … all appear in the same bundle).
+			if (isArg && parent.callee?.type === "Identifier") {
+				const args = (parent.arguments ?? []) as AstNode[];
+				const first = args[0];
+				const firstIsId = first?.type === "StringLiteral" &&
+					/^[a-z][A-Za-z0-9]*(?:\.[A-Za-z0-9]+)+$/.test(String(first.value));
+				if (firstIsId && args.length >= 2) {
+					const idx = args.indexOf(node);
+					const text = String(node.value ?? "");
+					// Argument 1 is the label, argument 2 the description. Both are
+					// prose when they contain a space or start with a capital.
+					const prose = /\s/.test(text.trim()) && /^[A-Z(]/.test(text.trim());
+					if (idx >= 1 && idx <= 2 && prose) {
+						return { role: "propDisplay", via: `positional:${idx}` };
+					}
+				}
+			}
 		}
 	}
 
@@ -1922,6 +1970,16 @@ const classifyLiteral = (node: AstNode, parents: AstNode[]): Classified => {
 		const isDataProp = (parent.type === "ObjectProperty" || parent.type === "ClassProperty" ||
 			parent.type === "PropertyDefinition") && parent.value === node && !parent.computed &&
 			DATA_PROPS[propKeyOf(parent)];
+		// `action` is a protocol token in most places (`{action:"stop"}`) but a
+		// user-visible phrase in the keyboard-shortcut table
+		// (`{keys:[…],action:"Move by word"}`). Decide by shape: a single
+		// lowercase token is a protocol value, multi-word prose is copy.
+		if (isDataProp && propKeyOf(parent) === "action" && parent.value === node) {
+			const text = String(node.value ?? "");
+			const proseShaped = /\s/.test(text.trim()) && /^[A-Z]/.test(text.trim()) &&
+				!/^[a-z]+(?:[._-][a-z]+)*$/.test(text.trim());
+			if (proseShaped) return { role: "propDisplay", via: "prop:action" };
+		}
 		if (isDataProp) return { role: "dataValue", via: "data:" + propKeyOf(parent) };
 		// Array elements of an identity list (values:/choices:/enum:) are config tokens.
 		if (parent.type === "ArrayExpression" && grand) {

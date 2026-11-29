@@ -114,6 +114,10 @@ const includeBrands = process.argv.includes("--include-brands");
 const DISPLAY_KEYS = new Set([
 	"label", "description", "title", "group", "summary", "hint", "placeholder",
 	"subtitle", "helpText", "text", "message",
+	// Keyboard-shortcut rows (`{keys:[…], action:"Move by word"}`).
+	"action",
+	// Command docs and descriptive leads that reach the `/` menu and panels.
+	"doc", "lead", "empty", "contextNote", "note", "head",
 ]);
 
 interface Miss {
@@ -170,6 +174,27 @@ const walk = (node: AstNode, parents: AstNode[]): void => {
 			if (!DISPLAY_KEYS.has(field)) continue;
 			const v = p.value as AstNode | undefined;
 			if (v?.type === "StringLiteral") record("settings", id, `ui.${field}`, String(v.value));
+		}
+	}
+
+	// ── keyboard-shortcut panel: [{title:"Navigation",rows:[{keys:[…],action:"…"}]}] ──
+	// Walked as plain object properties so a section title and every action
+	// phrase are checked. This panel is what the user sees on `/hotkeys`; it
+	// was entirely English while every other gate was green, because none of
+	// the keys it uses (`title` inside an array element, `action`) appeared in
+	// the settings or command tables.
+	if (node.type === "ObjectProperty" && (node.key as AstNode | undefined)?.type === "Identifier") {
+		const field = String((node.key as AstNode).name);
+		const v = node.value as AstNode | undefined;
+		if (field === "action" && v?.type === "StringLiteral") {
+			const text = String(v.value);
+			// `action` doubles as the argument-grammar field for slash commands
+			// (`action:"'take' | 'drop'"`), which must stay verbatim. Only the
+			// shortcut table holds prose here.
+			const grammarish = /^['"\[<(]|[|]|^[a-z]+$/.test(text.trim());
+			if (!grammarish && text.trim().split(/\s+/).length >= 2) {
+				record("settings", nearestProp(parents, "title") ?? "hotkeys", "hotkeys.action", text);
+			}
 		}
 	}
 

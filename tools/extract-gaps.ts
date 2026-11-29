@@ -113,6 +113,7 @@ const DISPLAY_KEYS: Record<string, true> = {
 	subtitle: true, helpText: true, emptyText: true, tooltip: true, about: true, notice: true,
 	caption: true, detail: true, warning: true, heading: true, message: true, text: true,
 	selectorText: true, tips: true, footer: true, header: true,
+	action: true, doc: true, lead: true, empty: true, contextNote: true, note: true, head: true,
 	// Capability/feature summaries reach `omp --help` verbatim; keep this in
 	// sync with patch.ts DISPLAY_KEYS or the gap report and the patcher
 	// disagree about what is translatable.
@@ -208,6 +209,20 @@ const classify = (node: AstNode, parents: AstNode[]): { role: string; via: strin
 		const calleeName = callee.type === "MemberExpression" ? propNameOf(callee) : nameOf(callee);
 		if (Array.isArray(parent.arguments) && parent.arguments.includes(node) && STYLE_CALLS[calleeName]) {
 			return { role: "styleCall", via: calleeName };
+		}
+		// Positional setting descriptors — keep in sync with patch.ts. Kept
+		// duplicated rather than imported because this tool must stay runnable
+		// without patch.ts's module side effects.
+		if (parent.callee.type === "Identifier" && Array.isArray(parent.arguments) && parent.arguments.includes(node)) {
+			const args = parent.arguments as AstNode[];
+			const first = args[0];
+			const firstIsId = first?.type === "StringLiteral" &&
+				/^[a-z][A-Za-z0-9]*(?:\.[A-Za-z0-9]+)+$/.test(String(first.value));
+			const idx = args.indexOf(node);
+			const text = String(node.value ?? "");
+			if (firstIsId && idx >= 1 && idx <= 2 && /\s/.test(text.trim()) && /^[A-Z(]/.test(text.trim())) {
+				return { role: "propDisplay", via: `positional:${idx}` };
+			}
 		}
 	}
 	return { role: "skip", via: parent?.type ?? "?" };
