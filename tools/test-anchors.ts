@@ -89,5 +89,22 @@ check(
 	off ? warningBody : "请等待当前响应完成或中止后再创建分叉。",
 );
 
+// Keyboard-shortcut panel and panel headings. These are single words, which the
+// literal scan treats as data tokens, so they only translate when the anchor /
+// head-literal pass wrapped them. A regression here is invisible to every
+// dictionary-based check, which is exactly how the panel stayed English.
+for (const [en, zh] of [
+	["Key", "按键"],
+	["Action", "操作"],
+	["End of line", "行尾"],
+	["Copy whole prompt", "复制整个提示词"],
+	["Paused", "已暂停"],
+	["Hook", "钩子"],
+	["| Key | Action |", "| 按键 | 操作 |"],
+	["delete at end", "末尾删除"],
+] as const) {
+	check(`panel text ${JSON.stringify(en)}`, helpers.t(en), off ? en : zh);
+}
+
 console.log(failed === 0 ? "\nall anchor runtime assertions hold" : `\n${failed} assertion(s) FAILED`);
 process.exit(failed === 0 ? 0 : 1);

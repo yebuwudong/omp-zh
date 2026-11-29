@@ -1805,15 +1805,42 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	// (`s.type==="Navigation"`), and one banning occurrence disqualifies the key
 	// wholesale — so the panel titles stayed English while the dictionary had
 	// every translation. Anchor the exact panel shape instead of the bare key.
-	{ name: "keyboard shortcuts panel titles", all: true,
+	// Only the `title:"…"` span is rewritten. An earlier version included the
+	// neighbouring `action:"End of line"` in the match, which *claimed* that
+	// span: anchors are reserved before the scan runs, so the action text was
+	// dropped from translation and stayed English — the very bug this panel was
+	// supposed to fix. Keep the anchor tight so the scan still owns the actions.
+	{ name: "keyboard shortcuts panel titles",
 	  find: 'return[{title:"Navigation",rows:[{keys:[',
 	  replace: `return[{title:${FN}("Navigation"),rows:[{keys:[` },
 	{ name: "keyboard shortcuts editing title",
-	  find: 'action:"End of line"}]},{title:"Editing",rows:',
-	  replace: `action:"End of line"}]},{title:${FN}("Editing"),rows:` },
+	  find: '}]},{title:"Editing",rows:[',
+	  replace: `}]},{title:${FN}("Editing"),rows:[` },
+	// Generic modal footer: `PgUp/PgDn scroll · Esc to close`. Built from a
+	// conditional prefix plus the close key, so the literal never exists whole.
+	{ name: "modal footer scroll hint",
+	  find: 'let d=`${l?"PgUp/PgDn scroll \\xB7 ":""}${r.closeKey??"Esc"} to close`',
+	  replace: `let d=${FN_FRAG}(\`\${l?"PgUp/PgDn scroll \\xB7 ":""}\${r.closeKey??"Esc"} to close\`)` },
+	// MCP connect banner: `Connected to MCP 2 servers: a, b.` — count and names
+	// are interpolated, so the phrase table has to carry the translated form.
+	{ name: "mcp connected summary",
+	  find: 'return`Connected to MCP ${UXs(n.length)}: ${D1t(n)}.`',
+	  replace: `${FN_FRAG}(\`Connected to MCP \${UXs(n.length)}: \${D1t(n)}.\`)` },
+	{ name: "mcp connecting",
+	  find: 'n.set(ye().fg("muted",`\\u25CC "${e}" is still connecting...`))',
+	  replace: `n.set(ye().fg("muted",${FN_FRAG}(\`\\u25CC "\${e}" is still connecting...\`)))` },
+	{ name: "mcp connected one",
+	  find: 'n.set(ye().fg("success",`${ye().symbols.symbol("status.enabled")} Connected to "${e}"`))',
+	  replace: `n.set(ye().fg("success",${FN_FRAG}(\`\${ye().symbols.symbol("status.enabled")} Connected to "\${e}"\`)))` },
+	// Markdown export of the shortcut panel: headers and section titles are
+	// pushed as bare literals (`t.push(\`**${r.title}**\`, "| Key | Action |", …)`),
+	// so neither is reachable by the scan.
+	{ name: "shortcuts markdown table header",
+	  find: 't.push(`**${r.title}**`,"| Key | Action |","|-----|--------|")',
+	  replace: `t.push(${FN_FRAG}(\`**\${r.title}**\`),${FN}("| Key | Action |"),${FN}("|-----|--------|"))` },
 	{ name: "keyboard shortcuts other title",
-	  find: 'action:"Copy whole prompt"}]},{title:"Other",rows:[{keys:[',
-	  replace: `action:"Copy whole prompt"}]},{title:${FN}("Other"),rows:[{keys:[` },
+	  find: '}]},{title:"Other",rows:[{keys:[',
+	  replace: `}]},{title:${FN}("Other"),rows:[{keys:[` },
 
 ];
 
@@ -2323,6 +2350,11 @@ const decideAll = (occurrences: Map<string, Occurrence[]>, dict: Record<string, 
 			if (riskyText && !DIRECT_ROLES[o.role]) { disallowed.push(o); continue; }
 			if (DIRECT_ROLES[o.role] || o.role === "groupKey" || o.role === "groupArrayElem") { accepted.push(o); continue; }
 			if (o.role === "other" && proseish && (key.length >= 12 || o.via === "ReturnStatement")) { accepted.push(o); continue; }
+			// Panel/table headers (`head:"Usage"`, `head:"Hook"`) are single words,
+			// so they fail the prose test above and were reported as stray. A
+			// `head` property is by definition a rendered heading — accept it
+			// whenever the occurrence is the display-side of that property.
+			if (o.role === "propDisplay" && o.via === "prop:head") { accepted.push(o); continue; }
 			if (o.role === "arrayElem" && proseish) { accepted.push(o); continue; }
 			disallowed.push(o);
 		}
@@ -2695,6 +2727,24 @@ const { occurrences, templateSites } = scanBundle(code, dict);
 	const { ops: tmplOps, missing: tmplMissing } = locateTemplates(code);
 	for (const missing of tmplMissing) console.warn(`template target skipped: ${missing}`);
 
+	// Panel/table headings spelled as a bare `head:"Word"`.
+	//
+	// These are single words, so the scan classifies them as data tokens, and
+	// the same string almost always appears somewhere else in the bundle as a
+	// protocol value — one such occurrence bans the key wholesale and the
+	// heading stays English (`/hotkeys` Key/Action, usage/pause/agent panels).
+	// `head:` is unambiguous though: in this bundle it is always a rendered
+	// heading, never a lookup key. Wrapping the literal is therefore safe and
+	// needs no anchor per heading, so new panels are covered automatically.
+	const headOps: { start: number; end: number; wrap: string | null; kind: "literal"; name?: string }[] = [];
+	for (const m of code.matchAll(/(?<![A-Za-z0-9_$])head:"((?:[A-Za-z][A-Za-z \/&'-]{0,40}))"/g)) {
+		const text = m[1];
+		if (!Object.hasOwn(dict, text)) continue;
+		const start = (m.index ?? 0) + "head:".length;
+		headOps.push({ start, end: start + m[0].length - "head:".length, wrap: FN as string | null, kind: "literal", name: `head:${text}` });
+	}
+	if (headOps.length > 0) console.log(`head literals: ${headOps.length} site(s)`);
+
 	// Overlaps are resolved by span size: the widest span wins and everything
 	// nested inside it is dropped. A template wrapper therefore beats the
 	// literal rewrites inside it — correct, because the wrapper translates the
@@ -2707,6 +2757,7 @@ const { occurrences, templateSites } = scanBundle(code, dict);
 		...ops.map(o => ({ start: o.start, end: o.end, wrap: (o.key === "<block>" ? FN_BLOCK : FN) as string | null, kind: "literal" as const })),
 		...rescuedOps.map(o => ({ start: o.start, end: o.end, wrap: FN as string | null, kind: "literal" as const })),
 		...tmplOps.map(o => ({ start: o.start, end: o.end, wrap: FN_FRAG as string | null, kind: "template" as const })),
+		...headOps,
 		// Generic scan result: every display-position template (direct property
 		// values and getter returns alike) wraps in the fragment helper. Ranked
 		// below anchors — an exact anchor span still wins on collision.

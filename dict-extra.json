@@ -5064,5 +5064,16 @@
   "Zhipu Coding Plan": "Zhipu Coding Plan",
   "zig build": "zig build",
   "zig build test": "zig build test",
-  "Open a local:// file in external editor": "在外部编辑器中打开 local:// 文件"
+  "Open a local:// file in external editor": "在外部编辑器中打开 local:// 文件",
+  "PgUp/PgDn scroll · ": "PgUp/PgDn 滚动 · ",
+  "delete at end": "末尾删除",
+  "Connected to MCP ": "已连接到 MCP ",
+  " is still connecting...": " 仍在连接…",
+  "Connected to \"": "已连接到 \"",
+  "1 server": "1 个服务",
+  "Usage-limit waits within retry.maxDelayMs are already allowed. Enable this to also wait past that cap when the provider reports a reset time, such as a 5-hour or weekly quota window. Waits are abortable (": "retry.maxDelayMs 之内的用量上限等待本来就被允许。启用后，当提供商报告重置时间（例如 5 小时或每周配额窗口）时，还可越过该上限继续等待。等待可中止（",
+  "Show predicted word completions as inline hints: ": "以内联提示显示预测的词补全：",
+  " accepts with a space, ": " 空格确认，",
+  " without": " 不确认",
+  "After a completed turn, ask the active model to predict your next message and show it as ghost text ": "一轮对话结束后，让当前模型预测你的下一条消息并以幽灵文本显示"
 }

@@ -186,6 +186,20 @@ const walk = (node: AstNode, parents: AstNode[]): void => {
 	if (node.type === "ObjectProperty" && (node.key as AstNode | undefined)?.type === "Identifier") {
 		const field = String((node.key as AstNode).name);
 		const v = node.value as AstNode | undefined;
+		// `head` is a table column header. The scan skips single words (`Key`,
+		// `Action`) as data tokens, so they need the anchor path — but the gate
+		// still has to *see* them or it reports success while the panel shows
+		// English. Check the wrapped form instead of the raw literal: these are
+		// resolved by anchors, not by the dictionary scan.
+		// `head` is a table/panel heading. Single words fail the scan's prose test,
+		// so a heading is only translated when it is wrapped in a helper call —
+		// checking the raw literal would flag headings that ARE translated.
+		if (field === "head" && v?.type === "StringLiteral") {
+			const text = String((v as AstNode).value).trim();
+			if (/^[A-Za-z][A-Za-z ]{1,30}$/.test(text) && Object.hasOwn(dict, text)) {
+				misses.push({ surface: "settings", id: "head", field: "head", value: text });
+			}
+		}
 		if (field === "action" && v?.type === "StringLiteral") {
 			const text = String(v.value);
 			// `action` doubles as the argument-grammar field for slash commands
