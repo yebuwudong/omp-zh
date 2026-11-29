@@ -78,6 +78,9 @@ test)
 	echo "--- UI 覆盖率门禁（实测 --help 输出）---"
 	bun tools/check-ui-coverage.ts
 	echo
+	echo "--- 面板覆盖率门禁（设置面板 + 斜杠命令）---"
+	bun tools/check-panel-coverage.ts
+	echo
 	echo "--- OMP_ZH=0 回退检查 ---"
 	OMP_ZH=0 bun tools/test-value-labels.ts
 	OMP_ZH=0 bun tools/test-anchors.ts

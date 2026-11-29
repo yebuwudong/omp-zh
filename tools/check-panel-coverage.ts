@@ -1,0 +1,238 @@
+#!/usr/bin/env bun
+/**
+ * Coverage gate for the two surfaces `--help` cannot see: the settings panel
+ * and the slash-command list.
+ *
+ * ## Why `--help` coverage was not enough
+ *
+ * `tools/check-ui-coverage.ts` proves the CLI help is translated, and it was
+ * green while the settings panel still showed `Bash`, `LSP`, `Out`,
+ * `GitHub CLI` and English descriptions. Those two surfaces are built from
+ * completely different tables inside the bundle:
+ *
+ *   settings   `ie({id:"tui.x", ui:{tab, group, label, description, options:[…]}})`
+ *   commands   `{name:"read", description:"Read numbered lines …"}`
+ *
+ * Nothing in the `--help` path touches either, so a green help gate says
+ * nothing about them. This tool walks both tables in the *patched* bundle and
+ * reports display strings that still have no translation.
+ *
+ * ## What it can and cannot prove
+ *
+ * It reports strings the dictionary cannot resolve — a hard, checkable claim.
+ * It cannot prove the runtime actually wraps every site (that needs a real
+ * TUI); `tools/test-value-labels.ts` covers the value-cell path and
+ * `--help` coverage covers the CLI path. Together they bracket the surface.
+ *
+ *   bun tools/check-panel-coverage.ts           # report
+ *   bun tools/check-panel-coverage.ts --json
+ *   bun tools/check-panel-coverage.ts --include-brands   # don't skip bare brands
+ *
+ * Exit code 1 when untranslated copy remains, so CI can gate on it.
+ */
+
+import { parse } from "@babel/parser";
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+const WORK = path.resolve(import.meta.dir, "..");
+
+interface AstNode {
+	type: string;
+	start?: number | null;
+	end?: number | null;
+	[key: string]: unknown;
+}
+
+const isNode = (v: unknown): v is AstNode =>
+	typeof v === "object" && v !== null && typeof (v as AstNode).type === "string";
+
+const cli = ((): string => {
+	const probe = Bun.spawnSync([process.execPath, path.join(WORK, "patch.ts"), "path"], {
+		stdout: "pipe", stderr: "ignore",
+	});
+	const p = probe.exitCode === 0 ? probe.stdout.toString().trim().split("\n").pop()?.trim() : "";
+	return p ?? "";
+})();
+if (!cli || !fs.existsSync(cli)) {
+	console.error("无法定位 omp 产物；先跑 ./omp-zh.sh apply");
+	process.exit(1);
+}
+
+const code = fs.readFileSync(cli, "utf8");
+const ast = parse(code, { sourceType: "module", errorRecovery: true }) as unknown as AstNode;
+
+/** Merged dictionary, matching how patch.ts builds it (identity entries drop out). */
+const dict: Record<string, string> = (() => {
+	const base = JSON.parse(fs.readFileSync(path.join(WORK, "dict.json"), "utf8"));
+	const out: Record<string, string> = { ...base };
+	const extraPath = path.join(WORK, "dict-extra.json");
+	if (fs.existsSync(extraPath)) {
+		for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(extraPath, "utf8")))) {
+			if (k !== v) out[k] = v as string;
+		}
+	}
+	return out;
+})();
+
+/**
+ * Values a translator cannot improve: product names, protocol names, format
+ * names. Reported separately so they do not drown the real misses.
+ */
+/**
+ * Proper nouns a translator must not touch.
+ *
+ * Deliberately tiny and explicit. A regex heuristic ("a Capitalised word") was
+ * wrong in the expensive direction: it classified `Bash`, `LSP`, `Grep` and
+ * `Glob` as brands, so the gate reported success while the settings panel
+ * showed them in English. Those are *tool and protocol* names that DO get a
+ * Chinese gloss (`Bash` → `Bash 终端`).
+ *
+ * Only model vendors, editors and font foundries belong here; everything else
+ * is expected to have a dictionary entry.
+ */
+const BRANDISH = new RegExp(
+	"^(?:" + [
+		// Model vendors / inference hosts.
+		"Fireworks", "Mnemopi", "Exa", "Aube", "Bubbie", "Codex", "Epoch", "Ladder",
+		"Leher", "Haetsal", "Hanul", "Himari", "Windsurf", "Cerebras", "Groq",
+		"Anthropic", "OpenAI", "Google", "Gemini", "DeepSeek", "Qwen", "Kimi",
+		"xAI", "Mistral", "Cohere", "Perplexity", "OpenRouter", "Vercel",
+		"Helmcode", "SingularityAPI", "Otari", "Keenable", "Sofya", "TypeSafe",
+		// Reverse-engineering / tooling products people write plugins for.
+		"IDA Pro", "IDA Python", "Ghidra", "Ghidra Python", "Binary Ninja", "Binary Ninja Python",
+		// Editor/terminal brands that appear as setting labels.
+		"Neovim", "Vim", "Emacs", "JetBrains", "VS Code", "Zed",
+		// VCS / vendor names used as settings group headings; also provider
+		// identities elsewhere in the bundle, so translating them is wrong.
+		"GitHub", "GitLab", "Git",
+	].join("|") + ")$",
+);
+
+const includeBrands = process.argv.includes("--include-brands");
+
+const DISPLAY_KEYS = new Set([
+	"label", "description", "title", "group", "summary", "hint", "placeholder",
+	"subtitle", "helpText", "text", "message",
+]);
+
+interface Miss {
+	surface: "settings" | "commands";
+	id: string;
+	field: string;
+	value: string;
+}
+
+const misses: Miss[] = [];
+const brands: Miss[] = [];
+const seen = new Set<string>();
+
+/** Nearest enclosing property value, walking outward from a node. */
+const nearestProp = (parents: AstNode[], name: string): string | undefined => {
+	for (let i = parents.length - 1; i >= 0; i--) {
+		const p = parents[i];
+		if (p.type === "ObjectProperty" && (p.key as AstNode | undefined)?.type === "Identifier" &&
+			String((p.key as AstNode).name) === name) {
+			const v = p.value as AstNode | undefined;
+			if (v?.type === "StringLiteral") return String(v.value);
+		}
+	}
+	return undefined;
+};
+
+const record = (surface: Miss["surface"], id: string | undefined, field: string, value: string): void => {
+	if (!/[A-Za-z]{2,}/.test(value)) return;
+	if (Object.hasOwn(dict, value)) return;
+	// A group heading that is a bare vendor/protocol name (`GitHub`, `Git`) reads
+	// fine untranslated and is also used as an identity elsewhere in the bundle
+	// (path joins, provider keys). Translating it would be wrong, not missing.
+	if (field === "ui.group" && BRANDISH.test(value)) {
+		brands.push({ surface, id: id ?? "?", field, value });
+		return;
+	}
+	const dedupe = `${surface}\u0000${field}\u0000${value}`;
+	if (seen.has(dedupe)) return;
+	seen.add(dedupe);
+	const miss: Miss = { surface, id: id ?? "?", field, value };
+	// A bare proper noun ("Exa", "Ghidra") has no translation to give.
+	if (!includeBrands && BRANDISH.test(value) && value.split(/\s+/).length <= 3) brands.push(miss);
+	else misses.push(miss);
+};
+
+const walk = (node: AstNode, parents: AstNode[]): void => {
+	// ── settings: ui: { tab, group, label, description, options:[{value,label}] } ──
+	if (node.type === "ObjectProperty" && (node.key as AstNode | undefined)?.type === "Identifier" &&
+		String((node.key as AstNode).name) === "ui" && (node.value as AstNode | undefined)?.type === "ObjectExpression") {
+		const id = nearestProp(parents, "id");
+		for (const p of ((node.value as AstNode).properties ?? []) as AstNode[]) {
+			if (p.type !== "ObjectProperty") continue;
+			const field = (p.key as AstNode | undefined)?.type === "Identifier" ? String((p.key as AstNode).name) : "";
+			if (!DISPLAY_KEYS.has(field)) continue;
+			const v = p.value as AstNode | undefined;
+			if (v?.type === "StringLiteral") record("settings", id, `ui.${field}`, String(v.value));
+		}
+	}
+
+	// ── slash commands / option labels: { name/description } and { value/label } ──
+	if (node.type === "ObjectExpression") {
+		const props = ((node.properties ?? []) as AstNode[]).filter(p => p.type === "ObjectProperty");
+		const pick = (name: string): AstNode | undefined =>
+			props.find(p => (p.key as AstNode | undefined)?.type === "Identifier" && String((p.key as AstNode).name) === name);
+		const nameP = pick("name");
+		const descP = pick("description");
+		// A described object with a name is a command/tool entry.
+		if (nameP && descP && (descP.value as AstNode | undefined)?.type === "StringLiteral") {
+			const nm = (nameP.value as AstNode | undefined);
+			const id = nm?.type === "StringLiteral" ? String(nm.value) : nm?.type === "Identifier" ? String(nm.name) : undefined;
+			// Environment-variable tables (`{name:"OPENAI_API_KEY", description:"OpenAI API"}`)
+			// describe a provider, not a command. Their descriptions are product
+			// names by nature; leave them.
+			if (id !== undefined && /^[A-Z][A-Z0-9_]{3,}$/.test(id)) {
+				brands.push({ surface: "commands", id, field: "description", value: String((descP.value as AstNode).value) });
+				return;
+			}
+			const value = String((descP.value as AstNode).value);
+			// Multi-word prose only: option enums are labelled by the settings pass.
+			if (value.trim().split(/\s+/).length >= 2) record("commands", id, "description", value);
+		}
+	}
+
+	parents.push(node);
+	for (const k of Object.keys(node)) {
+		if (k === "loc" || k === "start" || k === "end" || k === "leadingComments" || k === "trailingComments") continue;
+		const v = node[k];
+		if (Array.isArray(v)) {
+			for (const item of v) if (isNode(item)) walk(item, parents);
+		} else if (isNode(v)) walk(v, parents);
+	}
+	parents.pop();
+};
+
+walk(ast, []);
+
+if (process.argv.includes("--json")) {
+	console.log(JSON.stringify({ cli, misses, brands }, null, 2));
+} else {
+	console.log(`bundle: ${cli}`);
+	const bySurface = (s: Miss["surface"]) => misses.filter(m => m.surface === s);
+	console.log(`\n设置面板未译：${bySurface("settings").length} 条`);
+	for (const m of bySurface("settings").slice(0, 40)) {
+		console.log(`  [${m.id}] ${JSON.stringify(m.value).slice(0, 95)}`);
+	}
+	console.log(`\n命令/工具描述未译：${bySurface("commands").length} 条`);
+	for (const m of bySurface("commands").slice(0, 40)) {
+		console.log(`  [${m.id}] ${JSON.stringify(m.value).slice(0, 95)}`);
+	}
+	if (brands.length > 0) {
+		const distinct = [...new Set(brands.map(m => m.value))];
+		console.log(`\n品牌/专名（按设计保持英文，未计入失败）：${distinct.length} 个`);
+		console.log(`  ${distinct.slice(0, 20).join("、")}`);
+	}
+	console.log(
+		misses.length === 0
+			? "\n✓ 设置面板与命令描述没有未译文案"
+			: `\n✗ 共 ${misses.length} 条未译`,
+	);
+}
+
+process.exit(misses.length === 0 ? 0 : 1);
