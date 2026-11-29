@@ -289,6 +289,53 @@ const walk = (node: AstNode, parents: AstNode[]): void => {
 
 walk(ast, []);
 
+// ── interpolated templates: the first static fragment must be translated ──
+//
+// A description built as `` `Some text ${x} more text` `` is translated by the
+// *fragment* table, which substitutes whole static pieces. When the dictionary
+// only holds a shorter variant of the sentence, the lookup misses and the row
+// renders English while every other gate stays green — `Where the session draws
+// in a plain terminal…` shipped that way twice.
+//
+// Checking the rendered result, not the dictionary, is the only way to catch
+// it: the key that fails is a *fragment*, not the sentence anyone wrote down.
+const helperSrc = (() => {
+	const at = code.indexOf("var __omp_i18n_on=");
+	const to = code.indexOf("\n// @bun");
+	if (at === -1 || to === -1) return null;
+	try {
+		return new Function(`${code.slice(at, to)}; return __omp_i18n_f;`)() as (x: string) => string;
+	} catch {
+		return null;
+	}
+})();
+
+const untranslatedTemplates: { fragment: string }[] = [];
+if (helperSrc) {
+	const seen = new Set<string>();
+	for (const m of code.matchAll(/get description\(\)\{return __omp_i18n_f\(`([^`]+)`\)/g)) {
+		// First static fragment: the part before any `${…}`.
+		const first = m[1].split(/\$\{[^}]*\}/)[0];
+		if (!/[A-Za-z]{4,}/.test(first) || /[\u4e00-\u9fff]/.test(first)) continue;
+		if (seen.has(first)) continue;
+		seen.add(first);
+		// The bundle carries the fragment table, so the helper resolves against
+		// whatever was baked in at apply time. That makes the check report the
+		// *last* apply, not the dictionary — which is what we want: if apply
+		// dropped the key, the rendered string is English and this fires.
+		// "Contains any Chinese" is not enough: short fragment keys (`session` →
+		// 会话, `on` → 开) turn a couple of words Chinese while the sentence stays
+		// effectively English, and that is exactly how this gate missed the
+		// `Where the session draws…` regression. Require a real translation:
+		// most of the ASCII letters must have been replaced.
+		const rendered = helperSrc(first);
+		const asciiBefore = (first.match(/[A-Za-z]/g) ?? []).length;
+		const asciiAfter = (rendered.match(/[A-Za-z]/g) ?? []).length;
+		const translated = asciiBefore === 0 ? 1 : 1 - asciiAfter / asciiBefore;
+		if (translated < 0.5) untranslatedTemplates.push({ fragment: first });
+	}
+}
+
 if (process.argv.includes("--json")) {
 	console.log(JSON.stringify({ cli, misses, brands }, null, 2));
 } else {
@@ -307,11 +354,18 @@ if (process.argv.includes("--json")) {
 		console.log(`\n品牌/专名（按设计保持英文，未计入失败）：${distinct.length} 个`);
 		console.log(`  ${distinct.slice(0, 20).join("、")}`);
 	}
+	if (untranslatedTemplates.length > 0) {
+		console.log(`\n插值模板未译（片段表缺键）：${untranslatedTemplates.length} 条`);
+		for (const t of untranslatedTemplates.slice(0, 12)) {
+			console.log(`  ${JSON.stringify(t.fragment.slice(0, 95))}`);
+		}
+	}
+	const total = misses.length + untranslatedTemplates.length;
 	console.log(
-		misses.length === 0
+		total === 0
 			? "\n✓ 设置面板与命令描述没有未译文案"
-			: `\n✗ 共 ${misses.length} 条未译`,
+			: `\n✗ 共 ${total} 条未译`,
 	);
 }
 
-process.exit(misses.length === 0 ? 0 : 1);
+process.exit(misses.length + untranslatedTemplates.length === 0 ? 0 : 1);
