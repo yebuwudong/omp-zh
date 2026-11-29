@@ -2974,7 +2974,7 @@
   "Neer": "Neer",
   "Nemotron 0.6B (live streaming, English)": "Nemotron 0.6B（实时流式，英文）",
   "Nerd": "Nerd",
-  "Nerd Font": "Nerd Font",
+  "Nerd Font": "Nerd 字体",
   "Nerd Font + Emoji": "Nerd Font + Emoji",
   "Nerd Font glyph where the Nerd Font symbol preset renders it, else the emoji (default)": "在 Nerd Font 符号预设可渲染处使用 Nerd Font 字形，否则使用 emoji（默认）",
   "Never classify prompts for prewalk": "从不为预执行分类提示词",
@@ -5221,5 +5221,12 @@
   "to delete": "删除",
   "to show all": "显示全部",
   "to copy again": "再次复制",
-  "to copy": "复制"
+  "to copy": "复制",
+  "Connecting to MCP servers: ": "正在连接 MCP 服务：",
+  "Dark": "深色",
+  "ASCII": "ASCII",
+  "Connect to MCP servers": "连接 MCP 服务",
+  "unicode": "Unicode",
+  "nerd": "Nerd 字体",
+  "ascii": "ASCII"
 }

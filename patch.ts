@@ -1846,6 +1846,13 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	// word is produced by a ternary, so it is not part of the static text the
 	// fragment table rewrites — the row rendered `技能列表：on`. Translate the
 	// state word through the helper too.
+	// History-panel footer: `iQd` returns [keybinding, label] pairs and only
+	// `delete at end` was wrapped, so the row rendered
+	// "↑/↓ navigate · ⏎ select · ⌫ 末尾删除 · Esc cancel".
+	{ name: "history footer labels",
+	  find: 'return[[wc(e),"navigate"],[Mn("tui.select.confirm","enter",e),"select"],[Er(e,"delete"),"delete at end"],[Mn("tui.select.cancel","escape",e),"cancel"]]',
+	  replace: `return[[wc(e),${FN}("navigate")],[Mn("tui.select.confirm","enter",e),${FN}("select")],[Er(e,"delete"),${FN}("delete at end")],[Mn("tui.select.cancel","escape",e),${FN}("cancel")]]` },
+
 	// `Preview:` caption above the settings preview pane. The dictionary has the
 	// entry, but the label is passed straight into `fg("muted", …)` at three
 	// render sites, so the scan never saw it as a display literal.
@@ -2831,6 +2838,27 @@ const { occurrences, templateSites } = scanBundle(code, dict);
 	// `head:` is unambiguous though: in this bundle it is always a rendered
 	// heading, never a lookup key. Wrapping the literal is therefore safe and
 	// needs no anchor per heading, so new panels are covered automatically.
+	// Settings option labels (`options:[{value:"unicode",label:"Unicode"}]`).
+	//
+	// The scan wraps most of them, but a label whose literal also appears in a
+	// data position elsewhere (a provider id, a wire token) gets banned wholesale
+	// and the row then renders the raw value: `符号预设  Unicode`. `label` inside
+	// an `options:` array is unambiguously a display string, so wrap it
+	// regardless of what the key does elsewhere.
+	const optionLabelOps: { start: number; end: number; wrap: string | null; kind: "literal"; name?: string }[] = [];
+	for (const m of code.matchAll(/options:\[((?:\{[^{}]*\},?)+)\]/g)) {
+		const blockStart = (m.index ?? 0) + m[0].indexOf(m[1]);
+		const block = m[1];
+		for (const lm of block.matchAll(/(?<![A-Za-z0-9_$])label:"((?:[^"\\]|\\.){1,80})"/g)) {
+			const text = lm[1];
+			if (!Object.hasOwn(dict, text)) continue;
+			if (!/[A-Za-z]{2,}/.test(text)) continue;
+			const start = blockStart + (lm.index ?? 0) + "label:".length;
+			optionLabelOps.push({ start, end: start + lm[0].length - "label:".length, wrap: FN as string | null, kind: "literal", name: `option:${text}` });
+		}
+	}
+	if (optionLabelOps.length > 0) console.log(`option labels: ${optionLabelOps.length} site(s)`);
+
 	const headOps: { start: number; end: number; wrap: string | null; kind: "literal"; name?: string }[] = [];
 	for (const m of code.matchAll(/(?<![A-Za-z0-9_$])head:"((?:[A-Za-z][A-Za-z \/&'-]{0,40}))"/g)) {
 		const text = m[1];
@@ -2854,6 +2882,7 @@ const { occurrences, templateSites } = scanBundle(code, dict);
 		...tmplOps.map(o => ({ start: o.start, end: o.end, wrap: FN_FRAG as string | null, kind: "template" as const })),
 		...headOps,
 		...spanOps,
+		...optionLabelOps,
 		// Generic scan result: every display-position template (direct property
 		// values and getter returns alike) wraps in the fragment helper. Ranked
 		// below anchors — an exact anchor span still wins on collision.
