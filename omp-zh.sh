@@ -75,6 +75,9 @@ test)
 	echo
 	bun tools/test-anchors.ts
 	echo
+	echo "--- UI 覆盖率门禁（实测 --help 输出）---"
+	bun tools/check-ui-coverage.ts
+	echo
 	echo "--- OMP_ZH=0 回退检查 ---"
 	OMP_ZH=0 bun tools/test-value-labels.ts
 	OMP_ZH=0 bun tools/test-anchors.ts

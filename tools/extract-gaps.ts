@@ -113,9 +113,20 @@ const DISPLAY_KEYS: Record<string, true> = {
 	subtitle: true, helpText: true, emptyText: true, tooltip: true, about: true, notice: true,
 	caption: true, detail: true, warning: true, heading: true, message: true, text: true,
 	selectorText: true, tips: true, footer: true, header: true,
+	// Capability/feature summaries reach `omp --help` verbatim; keep this in
+	// sync with patch.ts DISPLAY_KEYS or the gap report and the patcher
+	// disagree about what is translatable.
+	summary: true,
 };
 const MODEL_FACING_SIBLINGS: Record<string, true> = {
-	parameters: true, inputSchema: true, loadMode: true, summary: true,
+	parameters: true, inputSchema: true, loadMode: true,
+	// NOTE: `summary` is intentionally absent. It is a *tool schema* sibling
+	// (model-facing docs) in some objects and a *capability summary* shown in
+	// `omp --help` in others. Treating it as universally model-facing is what
+	// kept 33 capability lines English while every gap report said 0. The
+	// capability objects are told apart by their sibling `defaultState`
+	// (see classifyCapabilitySummary below); everywhere else `summary` is
+	// simply a display key.
 };
 
 /** Skip strings that are code, flags, paths, or placeholders rather than prose. */

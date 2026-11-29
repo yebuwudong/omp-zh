@@ -1050,7 +1050,14 @@ const DATA_CALLS: Record<string, true> = {
  * them, even when the text looks like ordinary copy.
  */
 const MODEL_FACING_SIBLINGS: Record<string, true> = {
-	parameters: true, inputSchema: true, loadMode: true, summary: true,
+	parameters: true, inputSchema: true, loadMode: true,
+	// NOTE: `summary` is intentionally absent. It is a *tool schema* sibling
+	// (model-facing docs) in some objects and a *capability summary* shown in
+	// `omp --help` in others. Treating it as universally model-facing is what
+	// kept 33 capability lines English while every gap report said 0. The
+	// capability objects are told apart by their sibling `defaultState`
+	// (see classifyCapabilitySummary below); everywhere else `summary` is
+	// simply a display key.
 };
 /** Sibling property names that mark the enclosing object as a UI descriptor. */
 const UI_MARKERS: Record<string, true> = {
@@ -1062,6 +1069,11 @@ const DISPLAY_KEYS: Record<string, true> = {
 	subtitle: true, helpText: true, emptyText: true, tooltip: true, about: true, notice: true,
 	caption: true, detail: true, warning: true, heading: true, message: true, text: true,
 	selectorText: true, tips: true, footer: true, header: true,
+	// Capability/feature summaries (`{debug:{summary:"Debug a running process
+	// over DAP"}}`). These reach `omp --help` verbatim but had no display key,
+	// so the classifier marked them `skip` and they stayed English while every
+	// gap report said 0.
+	summary: true,
 };
 const SCHEMA_KEYS: Record<string, true> = {
 	inputSchema: true, parameters: true, properties: true, jsonSchema: true, argsSchema: true,
