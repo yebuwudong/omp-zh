@@ -3352,7 +3352,39 @@ const auditAnchors = async (): Promise<void> => {
 
 	let broken = 0;
 	const brokenRows: string[] = [];
+
+	// Report the semantic layer first: it runs before the text chain in
+	// planAnchors, so a text anchor it supersedes is expected to be unresolvable
+	// on a new release. Auditing only the text anchors would report those as
+	// MISSING and send the operator chasing a spelling that no longer needs to
+	// exist.
+	const semanticSuperseded = new Set<string>();
+	for (const semantic of SEMANTIC_ANCHORS) {
+		const planned = semantic.kind === "sink"
+			? planSink(code, { methods: semantic.methods, param: semantic.param, wrap: FN_FRAG })
+			: planToneTable(code, { entries: semantic.entries }, FN_FRAG);
+		if (!planned.ok) {
+			broken++;
+			const row = `MISSING   ${semantic.name} (semantic)\n            ${planned.error}`;
+			brokenRows.push(row);
+			console.log(row);
+			continue;
+		}
+		const detail = "method" in (planned.rewrites[0] ?? {})
+			? ` → ${planned.rewrites.map(r => (r as { method: string }).method).join(", ")}`
+			: ` (${planned.rewrites.length} site)`;
+		console.log(`ok        ${semantic.name}${detail}`);
+		for (const name of semantic.supersedes ?? []) semanticSuperseded.add(name);
+	}
+	if (semanticSuperseded.size > 0) {
+		console.log(`\n(semantic anchors cover ${semanticSuperseded.size} text anchor(s): ${[...semanticSuperseded].join(", ")})`);
+	}
+
 	for (const patch of ANCHOR_PATCHES) {
+		if (semanticSuperseded.has(patch.name)) {
+			console.log(`ok        ${patch.name} (superseded by semantic form)`);
+			continue;
+		}
 		const hits = resolveAnchor(code, patch);
 		if (hits.length === 0) {
 			// Same rescue rules as planAnchors, but reported instead of thrown.
