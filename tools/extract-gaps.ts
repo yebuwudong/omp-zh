@@ -113,7 +113,12 @@ const DISPLAY_KEYS: Record<string, true> = {
 	subtitle: true, helpText: true, emptyText: true, tooltip: true, about: true, notice: true,
 	caption: true, detail: true, warning: true, heading: true, message: true, text: true,
 	selectorText: true, tips: true, footer: true, header: true,
-	action: true, doc: true, lead: true, empty: true, contextNote: true, note: true, head: true,
+	action: true,
+	// Styled inline spans: `{s:"muted", t:"navigate"}`. `t` carries the rendered
+	// text of hint bars and status fragments — the `/` history footer
+	// ("↑/↓ navigate · ⏎ select · ⌫ 末尾删除 · Esc cancel") was half English
+	// because only the parts spelled as whole literals were seen.
+	t: true, doc: true, lead: true, empty: true, contextNote: true, note: true, head: true,
 	// Capability/feature summaries reach `omp --help` verbatim; keep this in
 	// sync with patch.ts DISPLAY_KEYS or the gap report and the patcher
 	// disagree about what is translatable.

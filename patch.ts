@@ -1073,6 +1073,11 @@ const DISPLAY_KEYS: Record<string, true> = {
 	// `action` was absent, so the whole panel rendered from untranslated
 	// literals even though every phrase had a dictionary entry.
 	action: true,
+	// Styled inline spans: `{s:"muted", t:"navigate"}`. `t` carries the rendered
+	// text of hint bars and status fragments — the `/` history footer
+	// ("↑/↓ navigate · ⏎ select · ⌫ 末尾删除 · Esc cancel") was half English
+	// because only the parts spelled as whole literals were seen.
+	t: true,
 	// Command/tool documentation strings that reach the `/` menu.
 	doc: true,
 	// Descriptive leads and empty-state text.
@@ -1823,6 +1828,15 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	  replace: `let d=${FN_FRAG}(\`\${l?"PgUp/PgDn scroll \\xB7 ":""}\${r.closeKey??"Esc"} to close\`)` },
 	// MCP connect banner: `Connected to MCP 2 servers: a, b.` — count and names
 	// are interpolated, so the phrase table has to carry the translated form.
+	// Settings tab labels. Nine of the ten are wrapped by the scan; `files` sits
+	// next to a tool-class property of the same name, and one banned occurrence
+	// disqualifies the whole key, so that one tab stayed English.
+	{ name: "settings tab label: files",
+	  find: 'files:{label:"Files",lead:',
+	  replace: `files:{label:${FN}("Files"),lead:` },
+	{ name: "mcp connecting summary",
+	  find: 'function HXs(e){return`Connecting to MCP servers: ${D1t(e)}\\u2026`}',
+	  replace: `function HXs(e){return ${FN_FRAG}(\`Connecting to MCP servers: \${D1t(e)}\\u2026\`)}` },
 	{ name: "mcp connected summary",
 	  find: 'return`Connected to MCP ${UXs(n.length)}: ${D1t(n)}.`',
 	  replace: `${FN_FRAG}(\`Connected to MCP \${UXs(n.length)}: \${D1t(n)}.\`)` },

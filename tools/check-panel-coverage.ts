@@ -212,6 +212,33 @@ const walk = (node: AstNode, parents: AstNode[]): void => {
 		}
 	}
 
+	// ── styled inline spans: {s:"muted", t:"navigate"} ──
+	// Hint bars and status fragments are assembled from these spans. The `/`
+	// history footer rendered "↑/↓ navigate · ⏎ select · ⌫ 末尾删除 · ⏎ cancel"
+	// — half English — because only the pieces spelled as bare literals were
+	// reachable. `t` carries the rendered text.
+	if (node.type === "ObjectProperty" && (node.key as AstNode | undefined)?.type === "Identifier" &&
+		String((node.key as AstNode).name) === "t" && (node.value as AstNode | undefined)?.type === "StringLiteral") {
+		const parent = parents[parents.length - 1];
+		if (parent?.type === "ObjectExpression") {
+			const siblings = ((parent.properties ?? []) as AstNode[])
+				.map(p => (p.key as AstNode | undefined)?.type === "Identifier" ? String((p.key as AstNode).name) : "");
+			// Only styled spans: a bare `t:` in a data object is a type token.
+			if (siblings.includes("s") || siblings.includes("style")) {
+				const text = String((node.value as AstNode).value).trim();
+				// Markdown/markup token names (`bold`, `/tree`, `dim`) are syntax
+				// vocabulary, not copy. Require a lowercase word that reads as UI
+				// affordance text: a known hint verb, or a multi-word phrase.
+				const isHintWord = /^(?:navigate|select|confirm|cancel|accept|close|search|toggle|expand|delete|move|back|next|previous|scroll|copy|paste|edit|save|quit|retry|skip|continue|open|submit|apply|reset|clear|filter|type to filter)$/i.test(text);
+				const isPhrase = text.split(/\s+/).length >= 2 && /[A-Za-z]{3,}/.test(text);
+				// Command grammar (`/btw <question>`, `omp plugin install <pkg>`) is
+				// syntax the user types, not copy to translate.
+				const isGrammar = /^(?:\/|omp\b|<)|[<>]|^[·•]\s/.test(text);
+				if (!isGrammar && (isHintWord || isPhrase)) record("settings", "span", "span.t", text);
+			}
+		}
+	}
+
 	// ── slash commands / option labels: { name/description } and { value/label } ──
 	if (node.type === "ObjectExpression") {
 		const props = ((node.properties ?? []) as AstNode[]).filter(p => p.type === "ObjectProperty");

@@ -102,6 +102,14 @@ for (const [en, zh] of [
 	["Hook", "钩子"],
 	["| Key | Action |", "| 按键 | 操作 |"],
 	["delete at end", "末尾删除"],
+	// Styled inline spans (`{s:"muted", t:"navigate"}`) build the hint bars.
+	// Half of the `/` history footer was English until `t` became a display key.
+	["navigate", "导航"],
+	["select", "选择"],
+	["cancel", "取消"],
+	["Type to filter", "输入以筛选"],
+	// Settings tab label that shares its name with a tool-class property.
+	["Files", "文件"],
 ] as const) {
 	check(`panel text ${JSON.stringify(en)}`, helpers.t(en), off ? en : zh);
 }
