@@ -1835,6 +1835,16 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	// Settings tab labels. Nine of the ten are wrapped by the scan; `files` sits
 	// next to a tool-class property of the same name, and one banned occurrence
 	// disqualifies the whole key, so that one tab stayed English.
+	// Slash-command descriptors built by a positional helper:
+	//   XUs("fast", "Toggle fast service (priority tier)")
+	// The helper stores the argument in `description:t`, so wrapping inside the
+	// helper would wrap a variable rather than the literal. Wrap at the call site.
+	{ name: "command descriptor: fast",
+	  find: 'XUs("fast","Toggle fast service (priority tier)")',
+	  replace: `XUs("fast",${FN}("Toggle fast service (priority tier)"))` },
+	{ name: "command descriptor: ultrafast",
+	  find: 'XUs("ultrafast","Toggle Ultrafast service on supported OpenAI-family models")',
+	  replace: `XUs("ultrafast",${FN}("Toggle Ultrafast service on supported OpenAI-family models"))` },
 	{ name: "settings tab label: files",
 	  find: 'files:{label:"Files",lead:',
 	  replace: `files:{label:${FN}("Files"),lead:` },
@@ -2762,6 +2772,27 @@ const { occurrences, templateSites } = scanBundle(code, dict);
 	const { ops: tmplOps, missing: tmplMissing } = locateTemplates(code);
 	for (const missing of tmplMissing) console.warn(`template target skipped: ${missing}`);
 
+	// Styled inline spans: `{s:"muted",t:"navigate"}`.
+	//
+	// `t` is already a display key, but these values are lowercase words
+	// (`navigate`, `select`, `cancel`) and the same literal also appears in
+	// protocol positions — `"sec-fetch-mode":"navigate"` in the browser headers,
+	// `new Event("navigate")`, `"popstate"` dispatch. One protocol occurrence
+	// bans the key wholesale, so the hint bar rendered half in English while the
+	// dictionary had every translation.
+	//
+	// A `{s:…,t:…}` pair is unambiguous: `s` is a style name, so this object is a
+	// rendered span. Wrap those and nothing else.
+	const spanOps: { start: number; end: number; wrap: string | null; kind: "literal"; name?: string }[] = [];
+	for (const m of code.matchAll(/\{s:"[a-z][a-z ]*",t:"((?:[^"\\]|\\.){1,80})"\}/g)) {
+		const raw = m[1];
+		if (!/[A-Za-z]{2,}/.test(raw)) continue;
+		const prefixLen = m[0].indexOf('t:"') + 't:"'.length;
+		const start = (m.index ?? 0) + prefixLen;
+		spanOps.push({ start, end: start + raw.length, wrap: FN as string | null, kind: "literal", name: `span:${raw}` });
+	}
+	if (spanOps.length > 0) console.log(`styled span literals: ${spanOps.length} site(s)`);
+
 	// Panel/table headings spelled as a bare `head:"Word"`.
 	//
 	// These are single words, so the scan classifies them as data tokens, and
@@ -2793,6 +2824,7 @@ const { occurrences, templateSites } = scanBundle(code, dict);
 		...rescuedOps.map(o => ({ start: o.start, end: o.end, wrap: FN as string | null, kind: "literal" as const })),
 		...tmplOps.map(o => ({ start: o.start, end: o.end, wrap: FN_FRAG as string | null, kind: "template" as const })),
 		...headOps,
+		...spanOps,
 		// Generic scan result: every display-position template (direct property
 		// values and getter returns alike) wraps in the fragment helper. Ranked
 		// below anchors — an exact anchor span still wins on collision.
@@ -3014,8 +3046,17 @@ const verify = async (): Promise<void> => {
 					badCallArg++;
 					problems.push(`FORBIDDEN key wrapped @${node.start}: ${String(arg.value)}`);
 				} else if (dictGet(dict, String(arg.value)) === undefined) {
-					badCallArg++;
-					problems.push(`arg not in dict @${node.start}: ${String(arg.value).slice(0, 50)}`);
+					// The bundle spells typography as escapes (`\u2026` for `…`),
+					// while the dictionary stores the decoded character. A literal
+					// containing an escape whose decoded form IS a dictionary key is
+					// therefore fine — the runtime helper looks up the source text,
+					// which still holds the escape, so this only affects the audit.
+					const raw = String(arg.value);
+					const decoded = raw.replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+					if (dictGet(dict, decoded) === undefined) {
+						badCallArg++;
+						problems.push(`arg not in dict @${node.start}: ${raw.slice(0, 50)}`);
+					}
 				}
 			} else if (nameOf(callee) === FN_BLOCK && !inPrologue) {
 				blockArgs++;

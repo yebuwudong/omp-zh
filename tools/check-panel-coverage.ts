@@ -218,14 +218,24 @@ const walk = (node: AstNode, parents: AstNode[]): void => {
 	// — half English — because only the pieces spelled as bare literals were
 	// reachable. `t` carries the rendered text.
 	if (node.type === "ObjectProperty" && (node.key as AstNode | undefined)?.type === "Identifier" &&
-		String((node.key as AstNode).name) === "t" && (node.value as AstNode | undefined)?.type === "StringLiteral") {
+		String((node.key as AstNode).name) === "t" &&
+		// Two shapes reach here: the raw literal (`t:"navigate"`) and the already
+		// wrapped form the anchor pass produces (`t:__omp_i18n_t("navigate")`).
+		// Unwrap the latter — otherwise the gate reads the helper call's source
+		// text and reports `__omp_i18n_t( · Autoresearch)` as untranslated.
+		((node.value as AstNode | undefined)?.type === "StringLiteral" ||
+			((node.value as AstNode | undefined)?.type === "CallExpression" &&
+				((((node.value as AstNode).arguments ?? []) as AstNode[])[0])?.type === "StringLiteral"))) {
+		const valueNode = (node.value as AstNode).type === "StringLiteral"
+			? (node.value as AstNode)
+			: (((node.value as AstNode).arguments ?? []) as AstNode[])[0];
 		const parent = parents[parents.length - 1];
 		if (parent?.type === "ObjectExpression") {
 			const siblings = ((parent.properties ?? []) as AstNode[])
 				.map(p => (p.key as AstNode | undefined)?.type === "Identifier" ? String((p.key as AstNode).name) : "");
 			// Only styled spans: a bare `t:` in a data object is a type token.
 			if (siblings.includes("s") || siblings.includes("style")) {
-				const text = String((node.value as AstNode).value).trim();
+				const text = String(valueNode.value).trim();
 				// Markdown/markup token names (`bold`, `/tree`, `dim`) are syntax
 				// vocabulary, not copy. Require a lowercase word that reads as UI
 				// affordance text: a known hint verb, or a multi-word phrase.
@@ -234,7 +244,10 @@ const walk = (node: AstNode, parents: AstNode[]): void => {
 				// Command grammar (`/btw <question>`, `omp plugin install <pkg>`) is
 				// syntax the user types, not copy to translate.
 				const isGrammar = /^(?:\/|omp\b|<)|[<>]|^[·•]\s/.test(text);
-				if (!isGrammar && (isHintWord || isPhrase)) record("settings", "span", "span.t", text);
+				// Defensive: if the literal still carries helper source (a stale
+				// rewrite or a parse artefact), it is not a display value.
+				const hasHelperSource = /_i18n_/.test(text);
+				if (!hasHelperSource && !isGrammar && (isHintWord || isPhrase)) record("settings", "span", "span.t", text);
 			}
 		}
 	}

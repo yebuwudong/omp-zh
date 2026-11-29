@@ -5188,5 +5188,22 @@
   "SVG": "SVG",
   "OSC 7501": "OSC 7501",
   "quit": "退出",
-  "Note on": "关于"
+  "Note on": "关于",
+  "Toggle fast service (priority tier)": "切换快速服务（优先层级）",
+  "Toggle Ultrafast service on supported OpenAI-family models": "对支持的 OpenAI 系列模型启用 Ultrafast 服务",
+  "… more ·": "… 更多 ·",
+  "… more": "… 更多",
+  "next launch": "下次启动",
+  "update failed": "更新失败",
+  "Rule applied:": "已应用规则：",
+  "On this machine": "本机",
+  "Full output:": "完整输出：",
+  "[branch summary]:": "[分支摘要]：",
+  "to clear the search": "清除搜索",
+  "to show all,": "显示全部，",
+  "for default": "表示默认",
+  "(enable via the tui.textSizing setting on a Kitty terminal)": "（在 Kitty 终端上通过 tui.textSizing 设置启用）",
+  "Empty saves to": "留空则保存到",
+  "Add another provider or continue.": "添加另一个提供商，或继续。",
+  "It stops at once, without cleanup.": "会立即停止，不做清理。"
 }
