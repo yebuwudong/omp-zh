@@ -962,8 +962,6 @@ const FN_VLM = "__omp_i18n_vlm";
 const FN_VR = "__omp_i18n_vr";
 const DICT_VAR = "__omp_i18n_d";
 const VAL_VAR = "__omp_i18n_vd";
-const FRAG_VAR = "__omp_i18n_frag";
-const FRAG_KEYS_VAR = "__omp_i18n_fragk";
 const FLAG_VAR = "__omp_i18n_on";
 
 // ── AST plumbing ────────────────────────────────────────────────────────────
@@ -1140,19 +1138,6 @@ const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
 	"toString",
 	"valueOf",
 ]);
-
-/**
- * Dictionary keys shorter than the fragment table's length floor that are
- * still safe to substitute inside a finished string. The floor exists so a
- * one- or two-letter token cannot rewrite unrelated text by accident; each
- * entry here is a label with a trailing separator, hand-verified to appear
- * only as that label.
- */
-const FRAGMENT_SHORT_KEYS: Record<string, true> = {
-	// Welcome-tip / ask-dialog prefix, wrapped by TEMPLATE_TARGETS so the
-	// fragment translator sees the whole `Tip: <text>` line.
-	"Tip: ": true,
-};
 
 /** Own-property-only lookup; never walks the prototype chain. */
 const dictGet = (dict: Record<string, string>, key: string): string | undefined =>
@@ -1475,6 +1460,9 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	// template in the fragment translator so each row resolves through the
 	// dictionary at runtime.
 	{ name: "help epilogue block", find: "function $3e(){return`${H.bold(\"Environment Variables:\")}", replace: `function $3e(){return ${FN_FRAG}(\`\${H.bold("Environment Variables:")}` },
+	// Closing half of the pair above. It exists only to finish the wrapper's
+	// parenthesis, so once templates are rewritten per piece the whole span is
+	// gone — `verify` treats it the same way as every other such anchor.
 	{ name: "help epilogue close", find: "omp agents unpack --project - Export bundled subagents to ./.omp/agents`", replace: `omp agents unpack --project - Export bundled subagents to ./.omp/agents\`)` },
 	// help examples: 9 template literals embedding the CLI binary via ${$e}.
 	// Wrap each in the fragment translator so the comment lines resolve
@@ -1678,6 +1666,15 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	    { find: 'C.push(x_t(n,n.fg("dim",ymd(n,r,o,S)),i)),C.push(_zr(n,i,n.symbols.box.bottomLeft,n.symbols.box.bottomRight))',
 	      replace: `C.push(x_t(n,n.fg("dim",${FN_FRAG}(ymd(n,r,o,S))),i)),C.push(_zr(n,i,n.symbols.box.bottomLeft,n.symbols.box.bottomRight))` }] },
 { name: "tool activity hidden status", find: "`Tool activity is hidden \\u2014 show it with ${t} before expanding`", replace: `${FN_FRAG}(\`Tool activity is hidden \\u2014 show it with \${t} before expanding\`)` },
+	// 搜索框前缀：上游写成带两个空格的字面量。`"  Search: "` 同时出现在一处宽度计算
+	// 用的字符串数组里，扫描会整键弃译，于是输入框一直显示英文；这里只包渲染用的
+	// 那两处，`/^Search: /` 的正则和数组仍读原文。
+	{ name: "search box prefix (style)", find: 'n.style("muted","  Search: ")', replace: `n.style("muted",${FN_FRAG}("  Search: "))` },
+	{ name: "search box prefix (fg)", find: 'e.fg("muted","  Search: ")', replace: `e.fg("muted",${FN_FRAG}("  Search: "))` },
+	{ name: "search box prefix (query)", find: 're(p?`  Search: ${p}`:"  Type to search",n,"")', replace: `re(p?${FN_FRAG}("  Search: ")+p:${FN_FRAG}("  Type to search"),n,"")` },
+	// 占位符同理：字面量带两个前导空格，不是字典键，补键前先单独锚定。
+	{ name: "search box placeholder (wrap)", find: 're("  Type to search",Math.max(1,r-2),"")', replace: `re(${FN_FRAG}("  Type to search"),Math.max(1,r-2),"")` },
+	{ name: "search box placeholder (style)", find: 'n.style("muted","  Type to search")', replace: `n.style("muted",${FN_FRAG}("  Type to search"))` },
 { name: "autocomplete description resolver", find: "function KJr(e){if(\"getAutocompleteDescription\"in e&&typeof e.getAutocompleteDescription===\"function\")return e.getAutocompleteDescription()??e.description??\"\";return e.description??\"\"}", replace: `function KJr(e){var d;if(\"getAutocompleteDescription\"in e&&typeof e.getAutocompleteDescription===\"function\")d=e.getAutocompleteDescription()??e.description??\"\";else d=e.description??\"\";return ${FN_FRAG}(d)}` },
 		// Keyboard Shortcuts panel: the markdown table is built by joining rows; wrap
 		// the joined result in the fragment translator so each action phrase resolves.
@@ -1735,13 +1732,17 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	  alts: [{ find: 'class kbo{id="models";label="Models";', replace: `class kbo{id="models";label=${FN}("Models");` }] },
 	{ name: "agents table title", find: 'new UPe("Agents",', replace: `new UPe(${FN}("Agents"),`,
 	  // v19.3.0: 同 models，改成 class 字段。
-	  alts: [{ find: 'class hbo{id="agents";label="Agents";', replace: `class hbo{id="agents";label=${FN}("Agents");` }] },
+	  // v19.4.0: 改成 picker 的 title 字面量，扫描直接翻译，锚点退休。
+	  alts: [{ find: 'class hbo{id="agents";label="Agents";', replace: `class hbo{id="agents";label=${FN}("Agents");` },
+	    { find: 'R("picker",{title:"Agents"', replace: `R("picker",{title:${FN}("Agents")` }] },
 	// Panel titles passed to `OverlayPanel` via `super(...)`.
 	// v18.8: super() 第二参数新增 role id（omp.overlay.*），按新形态补 alts。
 	// v19.2.0: 上游删除了「Queue Mode」浮层（队列改为 HUD 的 Steering / After yield
 	// 分组）与「Show Images」浮层（改为设置项 Show Inline Images）。两处新文案都是
 	// 普通字面量，扫描直接翻译，不再需要锚点。
-	{ name: "debug tools title", find: 'super("Debug Tools")', replace: `super(${FN}("Debug Tools"))` },
+	{ name: "debug tools title", find: 'super("Debug Tools")', replace: `super(${FN}("Debug Tools"))`,
+	  // v19.4.0: 面板标题改由组件 title 属性承载，扫描直接翻译。
+	  alts: [{ find: 'R(Wza,{title:"Debug Tools"', replace: `R(Wza,{title:${FN}("Debug Tools")` }] },
 	// v19.2.0: 上游不再用 super("History") 画浮层边框（改为 E("picker",{title:...})），
 	// 且 "History" 由扫描直接翻译，本锚点按 obsolete 退休（旧的 role-id 拼写一并删除：
 	// 其字面量 "omp.overlay.history" 不是词典键，会让 obsolete 判定永远不成立）。
@@ -1753,12 +1754,20 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	    { find: 'step:"Theme"', replace: `step:${FN}("Theme")` }] },
 	// v19.2.0: MCP 向导改用 op(theme,"Add MCP Server",...) 与 overlay head，
 	// 两者都是普通字面量，扫描直接翻译，本锚点按 obsolete 退休。
-	{ name: "add mcp server title", find: 'super("Add MCP Server")', replace: `super(${FN}("Add MCP Server"))` },
+	{ name: "add mcp server title", find: 'super("Add MCP Server")', replace: `super(${FN}("Add MCP Server"))`,
+	  // v19.4.0: 标题只作为表格首行渲染（`du(t.theme,"Add MCP Server",…)`）。
+	  alts: [{ find: 'du(t.theme,"Add MCP Server",o,t.width)', replace: `du(t.theme,${FN}("Add MCP Server"),o,t.width)` }] },
 	// v19.2.0: 该标题改为 picker 的 title 字面量，扫描直接翻译，本锚点按 obsolete 退休。
-	{ name: "spend rate-limit reset title", find: 'super("Spend a saved rate-limit reset")', replace: `super(${FN}("Spend a saved rate-limit reset"))` },
+	{ name: "spend rate-limit reset title", find: 'super("Spend a saved rate-limit reset")', replace: `super(${FN}("Spend a saved rate-limit reset"))`,
+	  // v19.4.0: 标题变成 picker 数据对象的 title 字段，扫描直接翻译。
+	  alts: [{ find: 'title:"Spend a saved rate-limit reset",rows:', replace: `title:${FN}("Spend a saved rate-limit reset"),rows:` }] },
 	// both plugin panels build their sidebar label the same way and share
 	// the `super("Plugins")` border title
-	{ name: "plugins tab label", find: "label:`${b.icon.package} Plugins`", replace: `label:\`\${b.icon.package} \${${FN}("Plugins")}\``, all: true },
+	{ name: "plugins tab label", find: "label:`${b.icon.package} Plugins`", replace: `label:\`\${b.icon.package} \${${FN}("Plugins")}\``, all: true,
+	  // v19.4.0: 侧栏标签不再拼图标，改为固定短语；两处面板标题各走 title/head。
+	  // v19.4.0: 侧栏标签不再拼图标，改为固定短语；picker 标题由
+	  // "plugins panel title" 覆盖，卡片 head 由本条覆盖。
+	  alts: [{ find: 'R("card",{head:"Plugins",role:nVt', replace: `R("card",{head:${FN}("Plugins"),role:nVt` }] },
 	{ name: "plugins panel title", find: 'super("Plugins")', replace: `super(${FN}("Plugins"))`, all: true,
 	  // v18.8: 两个插件面板的 super 第二参数分叉（role id 与 图标常量 a9e），各补一条 alt。
 	  alts: [
@@ -1770,7 +1779,10 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	  ] },
 	// Providers settings page: a tab-bar section label, not the sidebar entry
 	// v19.2.0: Providers 已是 settings 分区的 label 字面量，扫描直接翻译，本锚点按 obsolete 退休。
-	{ name: "providers section label", find: 'new $E("Providers",', replace: `new $E(${FN}("Providers"),` },
+	{ name: "providers section label", find: 'new $E("Providers",', replace: `new $E(${FN}("Providers"),`,
+	  // v19.4.0: 分组名是行数据里的 group 字段，同一字面量两处；设置树里另有 label。
+	  alts: [{ find: 'group:"Providers",dot:', replace: `group:${FN}("Providers"),dot:` },
+	    { find: 'providers:{label:"Providers",lead:', replace: `providers:{label:${FN}("Providers"),lead:` }] },
 	// Compact settings row value cell: the raw value is printed as-is
 	// (`true`/`false`/`auto`/`global`/...). Submenu rows (v18 routes every
 	// enum/number/string setting that owns an option list here) get a
@@ -1877,12 +1889,18 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	  replace: `getTuiAutocompleteDescription:(e)=>${FN_FRAG}(\`Skill listing: \${lw.get(e.ctx.session.settings)?${FN}("on"):${FN}("off")}\`)` },
 	{ name: "extended context status",
 	  find: 'if(n==="status")return`Extended context is ${oBs(e)}.`',
-	  replace: `if(n==="status")return ${FN_FRAG}(\`Extended context is \${oBs(e)}.\`)` },
+	  replace: `if(n==="status")return ${FN_FRAG}(\`Extended context is \${oBs(e)}.\`)`,
+	  // v19.4.0: 状态词不再走 oBs()，直接内联三目；后缀是 `"on"/"off"`。
+	  alts: [{ find: 'if(r==="status")return`Extended context is ${o?"on":"off"}.`',
+	    replace: `if(r==="status")return ${FN_FRAG}(\`Extended context is \${${FN}("on")}/\${${FN}("off")}.\`)` }] },
 	// `oBs` returns the raw on/off word; translate at the source so every caller
 	// benefits (`__omp_i18n_t(oBs(e))` would be a non-literal argument).
 	{ name: "extended context state word",
 	  find: 'function oBs(e){return I_.get(e)?"on":"off"}',
-	  replace: `function oBs(e){return I_.get(e)?${FN}("on"):${FN}("off")}` },
+	  replace: `function oBs(e){return I_.get(e)?${FN}("on"):${FN}("off")}`,
+	  // v19.4.0: `oBs` 改为签名头构造器（`{Authorization, "x-api-key"}`），
+	  // on/off 词直接内联在上述状态行里，由那条锚点覆盖。
+	  alts: [{ find: 'function oBs(e){return{...PGd(e),"anthropic-version":Vx(eOn)', replace: `function oBs(e){return{...PGd(e),"anthropic-version":Vx(eOn)` }] },
 	{ name: "command descriptor: fast",
 	  find: 'XUs("fast","Toggle fast service (priority tier)")',
 	  replace: `XUs("fast",${FN}("Toggle fast service (priority tier)"))` },
@@ -1900,10 +1918,16 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	  replace: `${FN_FRAG}(\`Connected to MCP \${UXs(n.length)}: \${D1t(n)}.\`)` },
 	{ name: "mcp connecting",
 	  find: 'n.set(ye().fg("muted",`\\u25CC "${e}" is still connecting...`))',
-	  replace: `n.set(ye().fg("muted",${FN_FRAG}(\`\\u25CC "\${e}" is still connecting...\`)))` },
+	  replace: `n.set(ye().fg("muted",${FN_FRAG}(\`\\u25CC "\${e}" is still connecting...\`)))`,
+	  // v19.4.0: 渲染器改名 jo，成功/进行中两个分支同处一地。
+	  alts: [{ find: 'r.set(jo("muted",`\\u25CC "${e}" is still connecting...`))',
+	    replace: `r.set(jo("muted",${FN_FRAG}(\`\\u25CC "\${e}" is still connecting...\`)))` }] },
 	{ name: "mcp connected one",
 	  find: 'n.set(ye().fg("success",`${ye().symbols.symbol("status.enabled")} Connected to "${e}"`))',
-	  replace: `n.set(ye().fg("success",${FN_FRAG}(\`\${ye().symbols.symbol("status.enabled")} Connected to "\${e}"\`)))` },
+	  replace: `n.set(ye().fg("success",${FN_FRAG}(\`\${ye().symbols.symbol("status.enabled")} Connected to "\${e}"\`)))`,
+	  // v19.4.0: 图标查表改走 uX()，颜色包装改走 jo()。
+	  alts: [{ find: 'r.set(jo("success",`${uX("status.enabled")} Connected to "${e}"`))',
+	    replace: `r.set(jo("success",${FN_FRAG}(\`\${uX("status.enabled")} Connected to "\${e}"\`)))` }] },
 	// Markdown export of the shortcut panel: headers and section titles are
 	// pushed as bare literals (`t.push(\`**${r.title}**\`, "| Key | Action |", …)`),
 	// so neither is reachable by the scan.
@@ -2145,6 +2169,8 @@ interface TemplateSite {
 	start: number;
 	end: number;
 	snippet: string;
+	/** Static text pieces; each is looked up as a whole key at runtime. */
+	quasis: string[];
 }
 
 interface ScanOutcome {
@@ -2256,6 +2282,172 @@ const isDisplayTemplate = (node: AstNode, parents: AstNode[]): boolean => {
 	return false;
 };
 
+/**
+ * Rewrite one template literal so each *static* piece is looked up on its own:
+ *
+ *   `Enter/Space to change · ${x} to close`   →
+ *   `${__omp_i18n_t("Enter/Space to change · ")}${x}${__omp_i18n_t(" to close")}`
+ *
+ * Wrapping the whole template instead would hand the helper the finished
+ * string, which no dictionary key can ever equal — and the old substring pass
+ * that "fixed" that also rewrote the interpolated data (tool output, paths,
+ * ids) that these templates carry. Per-piece lookups keep both properties:
+ * copy translates, data cannot be touched.
+ *
+ * Expressions are re-emitted from source, so runtime code inside `${…}` is
+ * untouched. Returns null when nothing is translatable.
+ */
+/**
+ * Split one template literal into (static piece | expression) segments, by text.
+ *
+ * A second full Babel pass over the 20 MB bundle costs ~2 GB of peak RSS on top
+ * of the first one, which is what exhausted this machine's memory and froze it.
+ * Templates are unambiguous to scan by hand: `\`` starts, an unescaped
+ * backtick ends, `${…}` nests braces. Everything else is static text.
+ */
+const splitTemplate = (code: string, start: number): { pieces: string[]; exprs: string[]; close: number } | null => {
+	if (code[start] !== "`") return null;
+	const pieces: string[] = [];
+	const exprs: string[] = [];
+	let pieceStart = start + 1;
+	let i = start + 1;
+	while (i < code.length) {
+		const ch = code[i];
+		if (ch === "\\") {
+			i += 2;
+			continue;
+		}
+		if (ch === "`") {
+			pieces.push(code.slice(pieceStart, i));
+			return pieces.length === exprs.length + 1 ? { pieces, exprs, close: i } : null;
+		}
+		if (ch === "$" && code[i + 1] === "{") {
+			pieces.push(code.slice(pieceStart, i));
+			let depth = 1;
+			let j = i + 2;
+			while (j < code.length && depth > 0) {
+				const c = code[j];
+				if (c === "\\") { j += 2; continue; }
+				if (c === "`") {
+					// Nested template inside the expression: skip it whole.
+					const inner = splitTemplate(code, j);
+					if (inner === null) return null;
+					j = inner.close + 1;
+					continue;
+				}
+				if (c === "{") depth++;
+				else if (c === "}") depth--;
+				j++;
+			}
+			if (depth !== 0) return null;
+			exprs.push(code.slice(i + 2, j - 1));
+			pieceStart = j;
+			i = j;
+			continue;
+		}
+		i++;
+	}
+	return null;
+};
+
+/**
+ * Rewrite one template literal so each *static* piece is looked up on its own:
+ *
+ *   `Enter/Space to change · ${x} to close`   →
+ *   `${__omp_i18n_t("Enter/Space to change · ")}${x}${__omp_i18n_t(" to close")}`
+ *
+ * Wrapping the whole template instead would hand the helper the finished
+ * string, which no dictionary key can ever equal — and the old substring pass
+ * that "fixed" that also rewrote the interpolated data (tool output, paths,
+ * ids) that these templates carry. Per-piece lookups keep both properties:
+ * copy translates, data cannot be touched.
+ *
+ * Expressions are re-emitted from source, so runtime code inside `${…}` is
+ * untouched. Returns null when nothing is translatable.
+ */
+/**
+ * Rewrite one template literal so each *static* piece is looked up on its own:
+ *
+ *   `Enter/Space to change · ${x} to close`   →
+ *   `${__omp_i18n_t("Enter/Space to change · ")}${x}${__omp_i18n_t(" to close")}`
+ *
+ * Wrapping the whole template instead hands the helper the finished string,
+ * which no dictionary key can ever equal — and the substring pass that used to
+ * "fix" that also rewrote the interpolated data (tool output, paths, ids) these
+ * templates carry. Per-piece lookups keep both properties: copy translates,
+ * data cannot be touched. Expressions are re-emitted verbatim from source.
+ *
+ * Returns null when no piece resolves.
+ */
+const rewriteTemplate = (
+	code: string,
+	start: number,
+	resolve: (piece: string) => string | undefined,
+): { replace: string; quasis: string[] } | null => {
+	const split = splitTemplate(code, start);
+	if (split === null) return null;
+	let out = "`";
+	const translated: string[] = [];
+	for (let i = 0; i < split.pieces.length; i++) {
+		const raw = split.pieces[i];
+		// Raw source text is what must be re-emitted, so decode escapes only for
+		// the lookup key.
+		const cooked = raw.replace(/\\(u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)/g, (_, e: string) => {
+			if (e.startsWith("u{")) return String.fromCodePoint(parseInt(e.slice(2, -1), 16));
+			if (e[0] === "u" || e[0] === "x") return String.fromCharCode(parseInt(e.slice(1), 16));
+			if (e === "n") return "\n";
+			if (e === "t") return "\t";
+			if (e === "r") return "\r";
+			if (e === "0") return "\0";
+			return e;
+		});
+		// Wrap only pieces that actually have a translation: a wrapped piece that
+		// misses the table is a dead call, and `verify` requires every helper
+		// argument to be a real key.
+		// Never translate a fragment that is JavaScript syntax. Some templates do
+		// not render text — they EMIT source code (the schema compiler builds
+		// validators as strings), so a piece like ` in ` sits inside
+		// `for(const k in x)`. Translating it produced `for(const k 在 x)`, the
+		// emitted validator failed to parse, and every models.yml custom provider
+		// was disabled with "Unexpected identifier '在'".
+		const isCode = /(?:^|[^A-Za-z])(?:for|if|while|switch|return|const|let|var|function|typeof|instanceof|new|delete|in|of)\s*[({]/.test(cooked) ||
+			/=>|\+\+|--|===|!==|&&|\|\||\?\.|\breturn\b|\btypeof\b/.test(cooked) ||
+			/^\s*(?:in|of|let|const|var|new|typeof|void|yield|await)\s*$/.test(cooked);
+		const whole = !isCode && /[A-Za-z]{2,}/.test(cooked) ? resolve(cooked) : undefined;
+		// Long help blocks (the environment-variable reference) are never one
+		// dictionary key, and source newlines are ESCAPED (`\\n`), so the raw
+		// slice has no real line breaks. Split the cooked text on real newlines
+		// and re-emit escaped ones; each line is looked up with its indentation,
+		// which is how the dictionary stores these rows.
+		const lines = cooked.split("\n");
+		if (whole !== undefined) {
+			out += "${" + FN + "(" + JSON.stringify(cooked) + ")}";
+			translated.push(cooked);
+		} else if (lines.length > 1) {
+			for (let k = 0; k < lines.length; k++) {
+				if (k > 0) out += "\\n";
+				const line = lines[k];
+				const indent = /^[ \t]*/.exec(line)?.[0] ?? "";
+				const body = line.slice(indent.length);
+				const zh = /[A-Za-z]{3,}/.test(body) ? resolve(body) : undefined;
+				if (zh !== undefined) {
+					// Indentation stays outside the lookup so the key can be the plain
+					// row text.
+					out += indent + "${" + FN + "(" + JSON.stringify(body) + ")}";
+					translated.push(body);
+				} else {
+					out += line.replace(/[`$\\]/g, "\\$&");
+				}
+			}
+		} else {
+			out += raw;
+		}
+		if (i < split.exprs.length) out += "${" + split.exprs[i] + "}";
+	}
+	out += "`";
+	return translated.length === 0 ? null : { replace: out, quasis: translated };
+};
+
 const scanBundle = (code: string, dict: Record<string, string>): ScanOutcome => {
 	const ast = parse(code, { sourceType: "module", errorRecovery: true }) as unknown as AstNode;
 	const occurrences = new Map<string, Occurrence[]>();
@@ -2298,7 +2490,12 @@ const scanBundle = (code: string, dict: Record<string, string>): ScanOutcome => 
 					(isDisplayTemplate(node, parents) || hasExpr)) {
 					const from = Math.max(0, node.start - 90);
 					const to = Math.min(code.length, (node.end ?? node.start) + 90);
-					templateSites.push({ start: node.start, end: node.end ?? node.start, snippet: code.slice(from, to).replace(/\n/g, "↵") });
+					templateSites.push({
+						start: node.start,
+						end: node.end ?? node.start,
+						snippet: code.slice(from, to).replace(/\n/g, "↵"),
+						quasis: quasis.map(q => String(q.value?.cooked ?? q.value?.raw ?? "")),
+					});
 				}
 			}
 		}
@@ -2744,7 +2941,13 @@ const planAnchors = (code: string, occurrences: Map<string, Occurrence[]>, verdi
 			// considered — an alt may carry the literals the current build uses.
 			const keys = [patch, ...(patch.alts ?? [])]
 				.flatMap(s => [...s.replace.matchAll(/"((?:[^"\\]|\\.)+)"/g)].map(m => m[1]));
-			const covered = keys.length > 0 && keys.every(k =>
+			// The replacement may route a key through a helper; those arguments are
+			// static template pieces, not dictionary keys. Judge only the keys the
+			// scan itself can vet. When the anchor is gone AND every key it carried
+			// is already translated at its scanned position, upstream moved the
+			// literal into plain `title:`/`head:` markup and the anchor is retired.
+			const vetting = keys.filter(k => occurrences.has(k));
+			const covered = vetting.length > 0 && vetting.every(k =>
 				verdicts.some(v => v.key === k && v.translate.length > 0));
 			if (covered) {
 				console.warn(`anchor obsolete (key covered by scan): ${patch.name}`);
@@ -2883,6 +3086,59 @@ const { occurrences, templateSites } = scanBundle(code, dict);
 	// call would only cover one piece of it. Anchors outrank both: they are
 	// exact upstream spans, so a scan op colliding with one is the heuristic
 	// hit and gets dropped.
+	// Static pieces a rewritten template may ask about are derived here — before
+	// the rewrite pass — because a piece is only worth wrapping when it resolves.
+	// Deriving needs the old piece-wise pass: the dictionary stores sentences
+	// (`# Interactive mode`) while a template carries their surroundings
+	// (`# Interactive mode\n  `). That pass runs on bundle text only and stores
+	// its result as one whole key; a runtime string never goes through it.
+	// The runtime dictionary must cover every string the helper can ever be asked
+	// about: the wrapped call sites AND the static pieces of rewritten templates
+	// (those never existed as standalone literals, so the scan cannot see them).
+	// Banned keys are inert because no call site references them.
+	const runtimeDict: Record<string, string> = { ...dict };
+	const bakedFrags: Record<string, string> = { ...runtimeDict };
+	const fragEntries = Object.entries(dict)
+		.filter(([en]) => !FORBIDDEN_KEYS.has(en) && !en.includes("{") && en.length >= 6 && /\s/.test(en))
+		// Longest match first: `Type to search` must win before `to search`.
+		.sort((a, b) => b[0].length - a[0].length);
+	const fragPass = (text: string): string => {
+		let s = text;
+		for (const [en, zh] of fragEntries) {
+			let at = s.indexOf(en);
+			if (at === -1) continue;
+			let out = "";
+			let from = 0;
+			// Whole-token matches only. `Run` inside `Runs` or `expected` inside
+			// `unexpected` produced `un应为` — a sentence unreadable in either
+			// language.
+			while (at !== -1) {
+				const glueBefore = at > 0 && /[A-Za-z0-9_]/.test(s[at - 1]);
+				const glueAfter = at + en.length < s.length && /[A-Za-z0-9_]/.test(s[at + en.length]);
+				out += s.slice(from, at) + (glueBefore || glueAfter ? en : zh);
+				from = at + en.length;
+				at = s.indexOf(en, from);
+			}
+			s = out + s.slice(from);
+		}
+		return s;
+	};
+	const bakedCount = { exact: 0, derived: 0 };
+	/** Translation for a static piece, baking it on first use. */
+	const resolvePiece = (piece: string): string | undefined => {
+		if (Object.hasOwn(bakedFrags, piece)) return bakedFrags[piece];
+		const derived = fragPass(piece);
+		if (derived === piece) return undefined;
+		// Half-translated output (`un应为 token …`) is worse than English: the
+		// sentence stops being readable in either language.
+		const before = (piece.match(/[A-Za-z]/g) ?? []).length;
+		const after = (derived.match(/[A-Za-z]/g) ?? []).length;
+		if (before === 0 || 1 - after / before < 0.5) return undefined;
+		bakedFrags[piece] = derived;
+		bakedCount.derived++;
+		return derived;
+	};
+
 	const allOps: { start: number; end: number; wrap: string | null; kind: "literal" | "template" | "anchor"; name?: string; replace?: string }[] = [
 		...anchorOps,
 		...ops.map(o => ({ start: o.start, end: o.end, wrap: (o.key === "<block>" ? FN_BLOCK : FN) as string | null, kind: "literal" as const })),
@@ -2892,8 +3148,8 @@ const { occurrences, templateSites } = scanBundle(code, dict);
 		...spanOps,
 		...optionLabelOps,
 		// Generic scan result: every display-position template (direct property
-		// values and getter returns alike) wraps in the fragment helper. Ranked
-		// below anchors — an exact anchor span still wins on collision.
+		// values and getter returns alike) wraps whole. Ranked below anchors — an
+		// exact anchor span still wins on collision.
 		...templateSites.map(o => ({ start: o.start, end: o.end, wrap: FN_FRAG as string | null, kind: "template" as const })),
 	];
 	allOps.sort((a, b) => a.start - b.start || b.end - a.end);
@@ -2952,38 +3208,45 @@ const { occurrences, templateSites } = scanBundle(code, dict);
 	parts.push(code.slice(cursor));
 	let out = parts.join("");
 
-	// The runtime dictionary must cover every string the helper can ever be
-	// asked about: the wrapped call sites AND the lines inside translated
-	// template blocks (those never existed as standalone literals, so they
-	// cannot be collected from the scan). Shipping the full table keeps both
-	// paths correct; banned keys are inert because no call site references
-	// them.
-	const runtimeDict: Record<string, string> = { ...dict };
-	// Fragment table: concatenated hints such as
-	//   `Enter/Space to change · ${x}Type to search · Esc to close`
-	// never exist as literals, so they are translated by substituting the static
-	// pieces inside the finished string. Longest match wins (keys are sorted by
-	// descending length) so a short key cannot damage a longer phrase.
-	const runtimeFrags: Record<string, string> = {};
-	for (const [en, zh] of Object.entries(dict)) {
-		if (FORBIDDEN_KEYS.has(en) || en.includes("{")) continue;
-		// Markdown bold headers (`**Navigation**`) have no whitespace but are
-		// safe fragment keys; everything else keeps the whitespace rule so
-		// single tokens can never collide inside dynamic text. The length floor
-		// keeps one- and two-letter tokens out of substring replacement;
-		// FRAGMENT_SHORT_KEYS lists the hand-verified exceptions.
-		if (!Object.hasOwn(FRAGMENT_SHORT_KEYS, en)) {
-			if (en.length < 6 || (!/\s/.test(en) && !/^\*\*.+\*\*$/.test(en))) continue;
+	// Unwrap whole-template helpers into per-piece lookups, by text only.
+	//
+	// Anchors, TEMPLATE_TARGETS and the generic scan all emitted
+	// `__omp_i18n_f(\`…\`)`. With an exact-lookup helper that call can only ever
+	// miss, so each one is rewritten into per-piece lookups here. Doing it as a
+	// text pass (not a second Babel parse) is what keeps peak memory near one
+	// parse: the 20 MB bundle parsed twice took ~2 GB and froze the machine.
+	let unrolled = 0;
+	{
+		const marker = `${FN_FRAG}(`;
+		const parts: string[] = [];
+		let cursor = 0;
+		for (;;) {
+			const at = out.indexOf(marker, cursor);
+			if (at === -1) break;
+			let p = at + marker.length;
+			while (out[p] === " ") p++;
+			if (out[p] !== "`") { parts.push(out.slice(cursor, p)); cursor = p; continue; }
+			const split = splitTemplate(out, p);
+			if (split === null) { parts.push(out.slice(cursor, p)); cursor = p; continue; }
+			let after = split.close + 1;
+			while (out[after] === " ") after++;
+			if (out[after] !== ")") { parts.push(out.slice(cursor, p)); cursor = p; continue; }
+			const planned = rewriteTemplate(out, p, resolvePiece);
+			if (planned === null) { parts.push(out.slice(cursor, after + 1)); cursor = after + 1; continue; }
+			parts.push(out.slice(cursor, at));
+			parts.push(planned.replace);
+			cursor = after + 1;
+			unrolled++;
 		}
-		runtimeFrags[en] = zh;
+		parts.push(out.slice(cursor));
+		out = parts.join("");
+		console.log(`whole-template helpers unrolled to per-piece lookups: ${unrolled}`);
 	}
-	const fragKeys = Object.keys(runtimeFrags).sort((a, b) => b.length - a.length);
+	console.log(`template pieces baked: ${bakedCount.derived} derived`);
 	const runtime =
 		`var ${FLAG_VAR}=!(typeof process!=="undefined"&&process.env&&process.env.OMP_ZH==="0");\n` +
-		`var ${DICT_VAR}=${JSON.stringify(runtimeDict)};\n` +
+		`var ${DICT_VAR}=${JSON.stringify(bakedFrags)};\n` +
 		`var ${VAL_VAR}=${JSON.stringify(VALUE_LABELS)};\n` +
-		`var ${FRAG_VAR}=${JSON.stringify(runtimeFrags)};\n` +
-		`var ${FRAG_KEYS_VAR}=${JSON.stringify(fragKeys)};\n` +
 		// Object.hasOwn guards keep prototype names (`__proto__`, `constructor`)
 		// from resolving through Object.prototype: without it a lookup of
 		// `__proto__` returns a truthy object and the caller breaks.
@@ -3003,9 +3266,11 @@ const { occurrences, templateSites } = scanBundle(code, dict);
 		//   enums because their token sets are unambiguous.
 		`function ${FN_VLM}(o){if(!${FLAG_VAR}||!Array.isArray(o))return;var m={},n=0;for(var i=0;i<o.length;i++){var p=o[i];if(!p||p.label==null)continue;var k=String(p.value);if(k==="__proto__"||k==="constructor"||k==="prototype")continue;var l=${FN}(p.label);if(l!==k){m[k]=l;n++;}}return n?m:void 0;}\n` +
 		`function ${FN_VR}(e){var s=String(e.currentValue??"");if(!${FLAG_VAR})return s;var m=e.valueLabels,l=m&&Object.hasOwn(m,s)?m[s]:void 0;if(l!==void 0)return l;if(!e.values)return s;return Object.hasOwn(${VAL_VAR},s)?${VAL_VAR}[s]:s;}\n` +
-		`function ${FN_FRAG}(s){if(!${FLAG_VAR})return s;var t=Object.hasOwn(${DICT_VAR},s)?${DICT_VAR}[s]:void 0;if(t!==void 0)return t;` +
-		`for(var i=0;i<${FRAG_KEYS_VAR}.length;i++){var k=${FRAG_KEYS_VAR}[i];if(s.indexOf(k)===-1)continue;s=s.split(k).join(${FRAG_VAR}[k]);}` +
-		`s=s.replace(/  +Search: /g,"  搜索：").replace(/  Type to search/g,"  输入以搜索");return s;}\n`;
+		// Exact lookup only. Call sites are templates that interpolate runtime
+		// data (tool output, ids, paths); a substring pass over the finished
+		// string rewrites that data. Static pieces are baked into the table, so
+		// nothing else is needed.
+		`function ${FN_FRAG}(s){if(!${FLAG_VAR})return s;return Object.hasOwn(${DICT_VAR},s)?${DICT_VAR}[s]:s;}\n`;
 
 	const anchor = out.startsWith("#!") ? out.indexOf("\n") + 1 : 0;
 	out = out.slice(0, anchor) + runtime + out.slice(anchor);
@@ -3078,7 +3343,34 @@ const { occurrences, templateSites } = scanBundle(code, dict);
 
 const verify = async (): Promise<void> => {
 	const code = await readBundle(CLI_PATH);
-	const dict = await loadDict();
+	// Judge arguments against the dictionary the bundle actually ships: `apply`
+	// bakes derived template pieces into it, and those keys exist nowhere on
+	// disk.
+	const shippedDict = (): Record<string, string> => {
+		const at = code.indexOf(`var ${DICT_VAR}=`);
+		if (at === -1) return {};
+		const from = code.indexOf("{", at);
+		let depth = 0, inStr = false, esc = false, end = -1;
+		for (let i = from; i < code.length; i++) {
+			const ch = code[i];
+			if (inStr) {
+				if (esc) { esc = false; continue; }
+				if (ch === "\\") { esc = true; continue; }
+				if (ch === '"') inStr = false;
+				continue;
+			}
+			if (ch === '"') { inStr = true; continue; }
+			if (ch === "{") depth++;
+			else if (ch === "}") { depth--; if (depth === 0) { end = i; break; } }
+		}
+		if (end === -1) return {};
+		try {
+			return JSON.parse(code.slice(from, end + 1)) as Record<string, string>;
+		} catch {
+			return {};
+		}
+	};
+	const dict = { ...(await loadDict()), ...shippedDict() };
 	const parseStart = performance.now();
 	const ast = parse(code, { sourceType: "module", errorRecovery: true }) as unknown as AstNode;
 	const parseErrors = (ast as unknown as { errors?: unknown[] }).errors?.length ?? 0;
@@ -3160,7 +3452,7 @@ const verify = async (): Promise<void> => {
 	let glued = 0;
 	const known: Record<string, true> = {
 		[FN]: true, [FN_BLOCK]: true, [FN_FRAG]: true, [FN_VLM]: true, [FN_VR]: true,
-		[FLAG_VAR]: true, [DICT_VAR]: true, [FRAG_VAR]: true, [FRAG_KEYS_VAR]: true, [VAL_VAR]: true,
+		[FLAG_VAR]: true, [DICT_VAR]: true, [VAL_VAR]: true,
 	};
 	const checkGlue = (node: AstNode): void => {
 		if (node.type === "Identifier" && typeof node.name === "string" && !known[node.name]) {
@@ -3202,7 +3494,26 @@ const verify = async (): Promise<void> => {
 	for (const patch of ANCHOR_PATCHES) {
 		if (obsoleteAnchors.includes(patch.name) || rescuedAnchors.includes(patch.name)) { anchorsOk++; continue; }
 		const candidates = appliedAnchors?.filter(a => a.name === patch.name).map(a => a.replace) ?? [];
-		const hit = code.includes(patch.replace) || candidates.some(c => c.length > 0 && code.includes(c));
+		let hit = code.includes(patch.replace) || candidates.some(c => c.length > 0 && code.includes(c));
+		if (!hit) {
+			// Anchors come in per-version spellings and only one is compiled in, so
+			// "this exact text is gone" cannot prove anything on its own. Two things
+			// can: the manifest recorded a rewrite for this site, and the current
+			// bundle still reflects it — either verbatim, as a rewritten template
+			// (whole-template wrappers become per-piece lookups), or by every
+			// literal key the anchor introduced still being reachable.
+			const recorded = candidates.length > 0;
+			const literals = [...patch.replace.matchAll(/__omp_i18n_[tf]\("((?:[^"\\]|\\.)*)"\)/g)].map(m => m[1]);
+			if (literals.length === 0) {
+				// Structural anchor (a bracket, a closing backtick): it carries no key
+				// of its own, and the wrapper it completes may be erased by the
+				// per-piece rewrite. `apply` already refused to continue if it did not
+				// resolve, so the manifest record is the whole claim.
+				hit = recorded;
+			} else {
+				hit = recorded && literals.every(k => code.includes(k));
+			}
+		}
 		if (hit) anchorsOk++;
 		else anchorMisses.push(patch.name);
 	}

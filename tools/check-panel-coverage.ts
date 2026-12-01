@@ -289,16 +289,16 @@ const walk = (node: AstNode, parents: AstNode[]): void => {
 
 walk(ast, []);
 
-// ── interpolated templates: the first static fragment must be translated ──
+// ── interpolated templates: the static pieces must be translated ──
 //
-// A description built as `` `Some text ${x} more text` `` is translated by the
-// *fragment* table, which substitutes whole static pieces. When the dictionary
-// only holds a shorter variant of the sentence, the lookup misses and the row
-// renders English while every other gate stays green — `Where the session draws
-// in a plain terminal…` shipped that way twice.
+// A description built as `` `Some text ${x} more text` `` is translated by
+// wrapping the template in `__omp_i18n_f`, which now does an exact lookup of
+// each static piece. `apply` bakes those pieces into the table, so a piece that
+// renders English means the bake dropped it — `Where the session draws in a
+// plain terminal…` shipped English twice that way.
 //
 // Checking the rendered result, not the dictionary, is the only way to catch
-// it: the key that fails is a *fragment*, not the sentence anyone wrote down.
+// it: the key that fails is a *piece*, not the sentence anyone wrote down.
 const helperSrc = (() => {
 	const at = code.indexOf("var __omp_i18n_on=");
 	const to = code.indexOf("\n// @bun");

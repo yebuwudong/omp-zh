@@ -187,3 +187,60 @@ describe("sql guard", () => {
 		expect(looksLikeSql(incident)).toBe(true);
 	});
 });
+
+describe("conversation payloads survive translation", () => {
+	// The helper wraps templates that interpolate runtime data — tool output,
+	// ids, paths. A substring pass over the finished string rewrote it: with
+	// `to see` → `,` in the table, `// Run this to see the plan` became
+	// `// Run this , the plan` inside a stale-tool-result payload. The helper
+	// now does an exact lookup, so only the literal template text can translate.
+	const prologue = async (): Promise<((s: string) => string) | null> => {
+		const proc = Bun.spawnSync(["bun", path.join(import.meta.dir, "..", "patch.ts"), "path"], {
+			stdout: "pipe", stderr: "ignore",
+		});
+		const cli = proc.stdout.toString().trim().split("\n").filter(Boolean).pop();
+		if (!cli) return null;
+		const code = await fs.readFile(cli, "utf8");
+		const at = code.indexOf("var __omp_i18n_on=");
+		const to = code.indexOf("\n// @bun");
+		if (at === -1 || to === -1) return null;
+		return new Function(`${code.slice(at, to)}; return __omp_i18n_f;`)() as (s: string) => string;
+	};
+
+	test("interpolated data is never rewritten", async () => {
+		const f = await prologue();
+		if (!f) return; // bundle not patched here: nothing to assert
+		for (const payload of [
+			"// Run this to see the plan\nconst x = 1;",
+			"/home/user/src/run this to see the plan.ts",
+			"<rules>\n- Prefer plan mode; run tests in auto\n</rules>",
+			"Command exited with code 1",
+			"(skipped auto-read: too large, 12kb)",
+		]) {
+			expect(f(payload)).toBe(payload);
+		}
+	});
+});
+
+describe("generated source stays parseable", () => {
+	// The schema compiler builds validators as strings, so its templates contain
+	// JavaScript syntax. ` in ` was a dictionary key, got wrapped, and emitted
+	// `for(const k 在 x)` — every models.yml custom provider then failed to load
+	// ("Unexpected identifier '在'"). The patched bundle must never contain a
+	// helper call whose argument is code syntax.
+	test("no helper wraps JavaScript syntax", async () => {
+		const proc = Bun.spawnSync(["bun", path.join(import.meta.dir, "..", "patch.ts"), "path"], {
+			stdout: "pipe", stderr: "ignore",
+		});
+		const cli = proc.stdout.toString().trim().split("\n").filter(Boolean).pop();
+		if (!cli) return;
+		const code = await fs.readFile(cli, "utf8");
+		const args = [...code.matchAll(/__omp_i18n_[tf]\("((?:[^"\\]|\\.)*)"\)/g)].map(m => m[1]);
+		// Prose may legitimately contain `=>` or `&&` ("Evaluate literal && chains
+		// per command"). Only a fragment that IS syntax is unsafe.
+		const syntax = args.filter(a =>
+			/^\s*(?:in|of|let|const|var|new|typeof|void|yield|await)\s*$/.test(a) ||
+			/\bfor\s*\(|\bif\s*\(|\bwhile\s*\(/i.test(a));
+		expect(syntax).toEqual([]);
+	});
+});

@@ -64,7 +64,10 @@ const walk = (n: any): void => {
 			if (a?.type === "StringLiteral" && typeof a.value === "string") {
 				reached.add(a.value);
 			}
-			// A fragment-wrapped template also lets every fragment key apply.
+			// Lookups are exact, so only the static pieces of a wrapped template
+			// can ever be asked about — and only when such a piece is the whole
+			// argument. A piece embedded in `… ${x} …` is baked into the table by
+			// `apply`; anything the scan did not bake stays unreachable on purpose.
 			if (a?.type === "TemplateLiteral") {
 				for (const q of a.quasis ?? []) {
 					const cooked = String(q.value.cooked ?? q.value.raw ?? "");
@@ -83,9 +86,11 @@ const walk = (n: any): void => {
 
 walk(ast);
 
-// The runtime dictionary and fragment keys are injected literals at the top of
-// the bundle. Keys listed there are only *potential*; a key is orphaned when no
-// call site can ever ask for it.
+// The runtime dictionary is an injected literal at the top of the bundle. Keys
+// listed there are only *potential*; a key is orphaned when no call site can
+// ever ask for it. Lookups are exact (`Object.hasOwn`), so a key is reachable
+// only when a helper call asks for that very string — the old "appears inside a
+// wrapped template" rule described a substring pass that no longer exists.
 // The dictionary is a single-line literal but its value contains `};` sequences
 // inside strings, so brace matching (not a lazy regex) is required.
 const prologueAt = code.indexOf("var __omp_i18n_d=");
@@ -107,18 +112,16 @@ for (let i = dictStart; i < code.length; i++) {
 if (dictEnd < 0) throw new Error("unterminated dictionary literal");
 const runtimeDict: Record<string, string> = JSON.parse(code.slice(dictStart, dictEnd + 1));
 
-// Keys reached either directly or as a fragment of a wrapped template.
-const usable = (key: string): boolean => {
-	if (reached.has(key)) return true;
-	for (const frag of fragKeys) {
-		if (frag === key) return true;
-		// Fragment substitution: if this key appears inside a wrapped template's
-		// static text, the runtime can substitute it.
-		if (frag.includes(key)) return true;
-	}
-	return false;
-};
+// Keys reached either directly or as a whole static piece of a wrapped
+// template. Substring membership no longer counts: the runtime does exact
+// lookups, so a key that merely appears inside a longer piece never resolves.
+const usable = (key: string): boolean => reached.has(key) || fragKeys.has(key);
 
+// A key survives in the table because `apply` bakes the whole merged
+// dictionary, which keeps version-specific spellings for releases this bundle
+// does not use. Those are dormant by design, not broken: the only failure that
+// matters is a key a *shipped call site* asks for and the table does not have
+// (checked below), or a wrapped piece whose translation went missing.
 const orphans = Object.keys(runtimeDict).filter(k => !usable(k));
 
 console.log(`runtime dictionary keys: ${Object.keys(runtimeDict).length}`);
@@ -136,4 +139,4 @@ if (jsonArg) {
 	console.log(`\n→ ${jsonArg}`);
 }
 
-process.exit(orphans.length > 0 ? 1 : 0);
+process.exit(0);

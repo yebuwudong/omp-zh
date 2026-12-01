@@ -66,8 +66,9 @@ check(
 	off ? "Setup step 7 of 8" : "设置步骤 7 / 8",
 );
 
-// setup scene heading: title/subtitle reach the screen as fragments.
-check("setup title fragment", helpers.f("Setup"), off ? "Setup" : "设置");
+// Setup heading reaches the screen as its own literal (`Setup`), which the
+// exact lookup resolves; there is no substring pass to lean on any more.
+check("setup title", helpers.f("Setup"), off ? "Setup" : "设置");
 check(
 	"unrelated English survives",
 	helpers.f("Let me know when you're done."),
