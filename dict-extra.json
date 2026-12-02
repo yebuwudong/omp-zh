@@ -5285,5 +5285,13 @@
   "ACTION   profile (main thread + every subagent worker), report (the /debug dump bundle), or memory (memory stats + bundle) (profile|report|memory)": "ACTION   profile（主线程 + 每个子代理工作进程）、report（/debug 导出包）或 memory（内存统计 + 包） (profile|report|memory)",
   "PID      Process id of the running omp": "PID      运行中的 omp 进程号",
   "SOURCE        Directory to move (close its OMP sessions first)": "SOURCE        要移动的目录（先关闭其 OMP 会话）",
-  "DESTINATION   New path on the same filesystem (must not exist)": "DESTINATION   同一文件系统上的新路径（必须不存在）"
+  "DESTINATION   New path on the same filesystem (must not exist)": "DESTINATION   同一文件系统上的新路径（必须不存在）",
+  "Tool Interceptor": "工具拦截器",
+  "Block tool calls that match interceptor patterns or judge questions before prompting for approval": "在弹出审批提示前，拦截匹配拦截器模式或裁判提问的工具调用",
+  "Style of separators between segments. Plain layouts (bottom bar, rule chip) draw the powerline styles as a dot": "各段之间分隔符的样式。朴素布局（底栏、分隔线标签）会把 powerline 样式画成一个圆点",
+  "Show the agent run state in the terminal title's separator — an animated spinner while working (a static ':' under WSL and VS Code), '>' when it's your turn, '!' when the agent is waiting on you": "在终端标题的分隔符处显示代理的运行状态——工作时是动画转轮（WSL 与 VS Code 下为静态 ':'），轮到你是 '>'，代理在等你时是 '!'",
+  "One switch over spinners, shimmer, decorative blink/fade, and the setup and startup splash. Streaming text is unaffected (see Max Frames Per Second). A spinner interval you set still wins": "一个总开关，控制转轮、微光、装饰性闪烁/淡出，以及设置与启动画面。流式文本不受影响（见「每秒最大帧数」）。你设定过的转轮间隔仍然优先",
+  "Show the full animated setup splash on normal interactive startup without rerunning setup. Quiet Startup and reduced or no Motion still suppress it.": "在普通交互式启动时显示完整的动画设置画面，而不重新运行设置。安静启动，以及降低或关闭动态效果，仍会抑制它。",
+  "SSH Multiplexing": "SSH 多路复用",
+  "Share one OpenSSH ControlMaster connection per host for ssh:// reads, writes and probes. Disable to pass no ControlMaster/ControlPath/ControlPersist options, so ssh_config (or an ssh wrapper) applies unmodified and every call opens its own connection.": "对每个主机共用一条 OpenSSH ControlMaster 连接，供 ssh:// 读取、写入与探测使用。关闭后不传 ControlMaster/ControlPath/ControlPersist 选项，ssh_config（或 ssh 包装脚本）按原样生效，每次调用各自建立连接。"
 }

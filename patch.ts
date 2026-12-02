@@ -1741,8 +1741,11 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	// 分组）与「Show Images」浮层（改为设置项 Show Inline Images）。两处新文案都是
 	// 普通字面量，扫描直接翻译，不再需要锚点。
 	{ name: "debug tools title", find: 'super("Debug Tools")', replace: `super(${FN}("Debug Tools"))`,
-	  // v19.4.0: 面板标题改由组件 title 属性承载，扫描直接翻译。
-	  alts: [{ find: 'R(Wza,{title:"Debug Tools"', replace: `R(Wza,{title:${FN}("Debug Tools")` }] },
+	  // v19.4.0: 面板标题改由组件 title 属性承载；v19.4.1 两个面板各有一处，
+	  // 组件名也不再是 Wza，故按 title 字面量精确锚定两处。
+	  all: true,
+	  alts: [{ find: '{title:"Debug Tools",items:', replace: `{title:${FN}("Debug Tools"),items:` },
+	    { find: '{title:"Debug Tools",icon:"bug",noun:"tools"', replace: `{title:${FN}("Debug Tools"),icon:"bug",noun:"tools"` }] },
 	// v19.2.0: 上游不再用 super("History") 画浮层边框（改为 E("picker",{title:...})），
 	// 且 "History" 由扫描直接翻译，本锚点按 obsolete 退休（旧的 role-id 拼写一并删除：
 	// 其字面量 "omp.overlay.history" 不是词典键，会让 obsolete 判定永远不成立）。
