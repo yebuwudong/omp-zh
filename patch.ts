@@ -1319,6 +1319,32 @@ const SPLIT_UI_STRINGS: Record<string, true> = {
 	Toggle: true,
 	"user turns": true,
 	"omp predict": true,
+	// `BUILTIN_TOOL_HELP` capability summaries (`{grep:{summary:…,defaultState:"on"}}`)
+	// reach `omp --help` verbatim. The same text is also a model-facing
+	// `summary` class field on the tool class (`summary="Search file contents
+	// by regex"`), which is classified `schema:toolClass` and bans the whole
+	// key — so `--help` kept two English rows while the gap report said 0.
+	// Allowlisted here: only the propDisplay copy is rewritten, the tool schema
+	// keeps English.
+	"Search file contents by regex": true,
+	"Synthesize an answer from long-term memory": true,
+	// Plan-review tool title (`{action:"apply",name:…,label:"Propose"}`). Its
+	// sibling `labelPresenter("Propose","title")` is handled by an anchor, since
+	// the minified local name (`cgl`) is invisible to role rules and the raw
+	// call expression would otherwise ban the whole key.
+	Propose: true,
+	// Path row span (`{s:"muted",t:" in "}` → "src 位于 /path"). The same literal
+	// is an element of the session-text compression table
+	// (`[[" because of ","∴"],…,[" in ",":"],…]`), where it is a *matching key*
+	// that must stay English — translating it would silently change how session
+	// text is abbreviated, and `tools/regressions.test.ts` rejects wrapped code
+	// fragments. `arrayElem` is not a split-safe role, so only the span moves.
+	" in ": true,
+	// Plan-review tool title (`{action:"discard",name:…,label:"Reject"}`). The
+	// same word is an ACP permission option name
+	// (`{optionId:"reject_once",name:"Reject",kind:"reject_once"}`), which is
+	// protocol identity and must stay English; only the title is copy.
+	Reject: true,
 };
 
 /**
@@ -1940,6 +1966,15 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	{ name: "keyboard shortcuts other title",
 	  find: '}]},{title:"Other",rows:[{keys:[',
 	  replace: `}]},{title:${FN}("Other"),rows:[{keys:[` },
+	// Plan-review tool title: `src/ui/tools/propose.tsx:46`
+	// `labelPresenter("Propose","title")`. The helper is a module-local function,
+	// so the bundler renames it (`cgl` in 19.4.10) — a role rule keyed on the
+	// source name can never fire on the minified bundle. Anchor on the stable
+	// string pair instead: the title is the first argument (UI copy), the second
+	// (`"title"`) is the payload field name and stays English.
+	{ name: "propose tool title",
+	  find: '("Propose","title")',
+	  replace: `(${FN}("Propose"),"title")` },
 
 ];
 
@@ -2037,6 +2072,24 @@ const classifyLiteral = (node: AstNode, parents: AstNode[]): Classified => {
 			return { role: "importSrc", via: parent.type };
 		}
 		if (parent.type === "ExpressionStatement" && grand?.type === "Program") return { role: "directive", via: "program" };
+		// `get description(){ return "How long to wait for a prediction; …" }` —
+		// settings rows compute their copy in a getter, so the literal's parent is a
+		// ReturnStatement and the object-literal rule below never sees it. Walk up
+		// to the enclosing getter/method and trust its key: a getter named
+		// `description`/`label`/`hint`/`title` returns copy by definition. The
+		// predicate (value, condition) is not part of the returned text, so this
+		// cannot translate logic.
+		if (parent.type === "ReturnStatement") {
+			for (let i = parents.length - 2; i >= 0 && i >= parents.length - 5; i--) {
+				const q = parents[i];
+				if (q.type === "ObjectMethod" || q.type === "ClassMethod" || q.type === "ClassPrivateMethod") {
+					const key = propKeyOf(q);
+					if (key && DISPLAY_KEYS[key] === true) return { role: "propDisplay", via: `return:get ${key}` };
+					break;
+				}
+				if (q.type === "FunctionDeclaration" || q.type === "FunctionExpression" || q.type === "ArrowFunctionExpression") break;
+			}
+		}
 		if (parent.type === "SwitchCase" && parent.test === node) return { role: "logic", via: "switch" };
 		if (parent.type === "MemberExpression" && parent.computed && parent.property === node) return { role: "logic", via: "computedMember" };
 		if (parent.type === "NewExpression" && nameOf(parent.callee as AstNode | undefined) === "RegExp") return { role: "logic", via: "regexp" };
@@ -2131,6 +2184,14 @@ const classifyLiteral = (node: AstNode, parents: AstNode[]): Classified => {
 			if (enclosing?.type === "ObjectExpression") {
 				const siblings = (enclosing.properties as AstNode[]).filter(p => isAstNode(p) && p.type === "ObjectProperty");
 				const names = siblings.map(propKeyOf);
+				// A tool definition (`{name, label, description, parameters}`) is
+				// model-facing for `description`, but `label` is the tool-call title
+				// rendered in the transcript. Banning the whole object left
+				// `label:"Log Experiment"` English even though the dictionary had
+				// 记录实验 — the only copy in that object a user ever reads.
+				if (propKeyOf(parent) === "label" && names.some(n => MODEL_FACING_SIBLINGS[n])) {
+					return { role: "propDisplay", via: "prop:toolLabel" };
+				}
 				// CLI arg schemas (`ns.string({description, required, ...})` inside the
 				// launchHelp args map) feed `--help`, not the model prompt: the enclosing
 				// object is the argument of an `ns.*` call. Distinguish by shape —

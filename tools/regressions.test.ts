@@ -238,9 +238,22 @@ describe("generated source stays parseable", () => {
 		const args = [...code.matchAll(/__omp_i18n_[tf]\("((?:[^"\\]|\\.)*)"\)/g)].map(m => m[1]);
 		// Prose may legitimately contain `=>` or `&&` ("Evaluate literal && chains
 		// per command"). Only a fragment that IS syntax is unsafe.
-		const syntax = args.filter(a =>
-			/^\s*(?:in|of|let|const|var|new|typeof|void|yield|await)\s*$/.test(a) ||
-			/\bfor\s*\(|\bif\s*\(|\bwhile\s*\(/i.test(a));
+		// A *padded* keyword (`" in "`, the path-row span `{s:"muted",t:" in "}`)
+		// renders as text and can never sit between code tokens; the template
+		// rewriter refuses code-shaped pieces outright (`isCode` in patch.ts), so
+		// the only way a keyword reaches generated source is as a bare literal.
+		const syntax = args.filter(a => {
+			const bare = a.trim();
+			const isKeyword = /^(?:in|of|let|const|var|new|typeof|void|yield|await)$/.test(bare);
+			if (isKeyword) return bare === a;
+			return /\bfor\s*\(|\bif\s*\(|\bwhile\s*\(/i.test(a);
+		});
 		expect(syntax).toEqual([]);
+		// The concrete incident shape: a translated keyword spliced into a loop
+		// head (`for(const k 在 x)`). No code header may contain CJK at all.
+		const brokenHeads = [...code.matchAll(/\b(?:for|if|while|switch)\s*\([^)]{0,200}/g)]
+			.filter(m => /[\u4e00-\u9fff]/.test(m[0]))
+			.map(m => m[0]);
+		expect(brokenHeads).toEqual([]);
 	});
 });

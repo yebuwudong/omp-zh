@@ -191,6 +191,21 @@ const classify = (node: AstNode, parents: AstNode[]): { role: string; via: strin
 	const parent = parents[parents.length - 1];
 	const grand = parents[parents.length - 2];
 
+	if (parent?.type === "ReturnStatement") {
+		// Settings rows compute their copy in a getter
+		// (`get description(){ return "How long to wait for a prediction; …" }`),
+		// so the parent is a ReturnStatement, not an object property. Mirror of
+		// patch.ts: a getter named after a display key returns copy by definition.
+		for (let i = parents.length - 2; i >= 0 && i >= parents.length - 5; i--) {
+			const q = parents[i];
+			if (q.type === "ObjectMethod" || q.type === "ClassMethod" || q.type === "ClassPrivateMethod") {
+				const k = propKeyOf(q);
+				if (k && DISPLAY_KEYS[k]) return { role: "propDisplay", via: `return:get ${k}` };
+				break;
+			}
+			if (q.type === "FunctionDeclaration" || q.type === "FunctionExpression" || q.type === "ArrowFunctionExpression") break;
+		}
+	}
 	if (parent && (parent.type === "ObjectProperty" || parent.type === "ClassProperty" || parent.type === "PropertyDefinition")) {
 		const key = propKeyOf(parent);
 		if (parent.value === node && !parent.computed && DISPLAY_KEYS[key]) {
@@ -202,6 +217,13 @@ const classify = (node: AstNode, parents: AstNode[]): { role: string; via: strin
 					(grand.value as AstNode | undefined)?.type === "CallExpression" &&
 					((grand.value as AstNode).callee as AstNode | undefined)?.type === "MemberExpression" &&
 					nameOf((((grand.value as AstNode).callee as AstNode).object) as AstNode | undefined) === "ns";
+				// 工具定义（`{name, label, description, parameters}`）里的 `label`
+				// 是工具调用标题（UI），`description`/`parameters` 才是模型侧；整对象
+				// 跳过会让 `label:"Log Experiment"` 永远不进入缺口清单（与 patch.ts
+				// 的 prop:toolLabel 分支保持一致）。
+				if (!nsCall && key === "label" && siblings.map(propKeyOf).some(n => MODEL_FACING_SIBLINGS[n])) {
+					return { role: "propDisplay", via: "toolLabel" };
+				}
 				if (!nsCall && siblings.map(propKeyOf).some(n => MODEL_FACING_SIBLINGS[n])) return { role: "skip", via: "modelFacing" };
 				if (grand?.type === "ObjectProperty" && propKeyOf(grand) === "properties") return { role: "skip", via: "jsonSchema" };
 			}
@@ -234,8 +256,20 @@ const classify = (node: AstNode, parents: AstNode[]): { role: string; via: strin
 };
 
 const visit = (node: AstNode, parents: AstNode[]): void => {
-	if (node.type === "StringLiteral" && typeof node.value === "string" && typeof node.start === "number") {
-		const value = node.value;
+	// A string containing both `"` and `'` is emitted by the bundler as a
+	// *template literal* with no substitutions
+	// (`` `Let lsp diagnostics with file "*" run the project's checkers …` ``).
+	// Scanning only StringLiteral made every such settings description invisible:
+	// the dictionary never got the text, so the patcher's template path had
+	// nothing to resolve and the panel stayed English while this tool reported 0.
+	let value: string | undefined;
+	if (node.type === "StringLiteral" && typeof node.value === "string") value = node.value;
+	else if (node.type === "TemplateLiteral" && Array.isArray(node.quasis) && (node.quasis as AstNode[]).length === 1 &&
+		Array.isArray(node.expressions) && (node.expressions as AstNode[]).length === 0) {
+		const q = node.quasis[0] as { value?: { cooked?: string; raw?: string } };
+		value = String(q.value?.cooked ?? q.value?.raw ?? "");
+	}
+	if (value !== undefined && typeof node.start === "number") {
 		// Control sequences (ANSI styling) are not copy: they must never enter
 		// the gap list, or the translator would "translate" escape codes.
 		if (dict[value] === undefined && !/[\u001b\x00-\x08\x0e-\x1f]/.test(value) &&

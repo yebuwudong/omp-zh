@@ -76,6 +76,15 @@ const dict: Record<string, string> = (() => {
 })();
 
 /**
+ * Dictionary keys with the padding stripped. `patch.ts` keys entries by the
+ * literal verbatim, so a padded row such as `"tiers T1→T6  "` (two trailing
+ * spaces used as column padding) is translated at runtime, but the span walker
+ * below trims every value before recording it — a padded key then looked
+ * missing. Compare against both spellings.
+ */
+const dictTrimmed = new Set(Object.keys(dict).map(k => k.trim()));
+
+/**
  * Values a translator cannot improve: product names, protocol names, format
  * names. Reported separately so they do not drown the real misses.
  */
@@ -131,8 +140,7 @@ const misses: Miss[] = [];
 const brands: Miss[] = [];
 const seen = new Set<string>();
 
-/** Nearest enclosing property value, walking outward from a node. */
-const nearestProp = (parents: AstNode[], name: string): string | undefined => {
+/** Nearest enclosing property value, walking outward from a node. */const nearestProp = (parents: AstNode[], name: string): string | undefined => {
 	for (let i = parents.length - 1; i >= 0; i--) {
 		const p = parents[i];
 		if (p.type === "ObjectProperty" && (p.key as AstNode | undefined)?.type === "Identifier" &&
@@ -144,9 +152,66 @@ const nearestProp = (parents: AstNode[], name: string): string | undefined => {
 	return undefined;
 };
 
+/**
+ * The text a settings field actually renders.
+ *
+ * Three shapes reach a `ui:` block and only the first was checked:
+ *   1. `label: "Workspace Diagnostics"` — a plain literal;
+ *   2. ``description: `Let lsp diagnostics with file "*" run …` `` — the
+ *      bundler emits a *template* literal whenever the text contains both
+ *      quote characters. `lsp.workspaceDiagnostics` shipped English this way
+ *      while this gate reported success;
+ *   3. `description:__omp_i18n_f(\`…\`)` / `__omp_i18n_t("…")` — the already
+ *      patched form. The helper looks the finished string up verbatim, so a
+ *      wrapped string that is not in the dictionary still renders English;
+ *      unwrap it and let `record` decide.
+ * Returns null for anything computed (concatenation, interpolation) — those are
+ * covered by the template gate instead.
+ */
+const displayText = (v: AstNode | undefined): string | null => {
+	if (!v) return null;
+	if (v.type === "StringLiteral") return typeof v.value === "string" ? v.value : null;
+	if (v.type === "TemplateLiteral") {
+		const exprs = (v.expressions ?? []) as AstNode[];
+		const quasis = (v.quasis ?? []) as { value?: { cooked?: string; raw?: string } }[];
+		if (exprs.length !== 0 || quasis.length !== 1) return null;
+		return String(quasis[0].value?.cooked ?? quasis[0].value?.raw ?? "");
+	}
+	if (v.type === "CallExpression") {
+		const callee = v.callee as AstNode | undefined;
+		const name = callee?.type === "Identifier" ? String(callee.name) : "";
+		if (name === "__omp_i18n_t" || name === "__omp_i18n_f") {
+			const args = (v.arguments ?? []) as AstNode[];
+			return displayText(args[0]);
+		}
+	}
+	return null;
+};
+
+/** Literal returned by a `get label(){ return "…" }` settings getter, if any. */
+const returnedLiteral = (fn: AstNode): string | null => {
+	const body = fn.body as AstNode | undefined;
+	const stmts = body?.type === "BlockStatement" ? ((body.body ?? []) as AstNode[]) : [];
+	for (const s of stmts) {
+		if (s.type !== "ReturnStatement") continue;
+		const arg = s.argument as AstNode | undefined;
+		if (!arg) continue;
+		const text = displayText(arg);
+		if (text !== null) return text;
+	}
+	return null;
+};
+
 const record = (surface: Miss["surface"], id: string | undefined, field: string, value: string): void => {
 	if (!/[A-Za-z]{2,}/.test(value)) return;
 	if (Object.hasOwn(dict, value)) return;
+	// Leading/trailing spaces are part of the rendered text (`"✓ Other: "` keeps a
+	// space before the appended value, `"tiers T1→T6  "` pads a status row), and
+	// patch.ts keys the dictionary by the literal verbatim. The span walker
+	// trims before recording, so a correctly translated padded literal looked
+	// missing: accept the trimmed key as resolved too.
+	if (Object.hasOwn(dict, value.trim())) return;
+	if (dictTrimmed.has(value.trim())) return;
 	// A group heading that is a bare vendor/protocol name (`GitHub`, `Git`) reads
 	// fine untranslated and is also used as an identity elsewhere in the bundle
 	// (path joins, provider keys). Translating it would be wrong, not missing.
@@ -169,11 +234,22 @@ const walk = (node: AstNode, parents: AstNode[]): void => {
 		String((node.key as AstNode).name) === "ui" && (node.value as AstNode | undefined)?.type === "ObjectExpression") {
 		const id = nearestProp(parents, "id");
 		for (const p of ((node.value as AstNode).properties ?? []) as AstNode[]) {
+			// `get description(){ return "…" }`: the copy is computed, so the
+			// property value is a function, not a literal.
+			if (p.type === "ObjectMethod" || p.type === "ClassMethod") {
+				const field = (p.key as AstNode | undefined)?.type === "Identifier" ? String((p.key as AstNode).name) : "";
+				if (!DISPLAY_KEYS.has(field)) continue;
+				const text = returnedLiteral(p);
+				if (text !== null) record("settings", id, `ui.${field}`, text);
+				continue;
+			}
 			if (p.type !== "ObjectProperty") continue;
 			const field = (p.key as AstNode | undefined)?.type === "Identifier" ? String((p.key as AstNode).name) : "";
 			if (!DISPLAY_KEYS.has(field)) continue;
-			const v = p.value as AstNode | undefined;
-			if (v?.type === "StringLiteral") record("settings", id, `ui.${field}`, String(v.value));
+			// Plain literals, bundler-emitted templates, and the patched helper
+			// form all land here; only interpolation is left to the template gate.
+			const text = displayText(p.value as AstNode | undefined);
+			if (text !== null) record("settings", id, `ui.${field}`, text);
 		}
 	}
 
@@ -259,6 +335,16 @@ const walk = (node: AstNode, parents: AstNode[]): void => {
 			props.find(p => (p.key as AstNode | undefined)?.type === "Identifier" && String((p.key as AstNode).name) === name);
 		const nameP = pick("name");
 		const descP = pick("description");
+		// Tool definitions (`{name, label, description, parameters}`) are model
+		// facing: `description` is prompt material that patch.ts never translates
+		// (`MODEL_FACING_SIBLINGS`), so demanding a translation here would keep
+		// this gate red forever — `log_experiment` is the live example (its text
+		// changed upstream and correctly stayed English). Their user-visible
+		// `label` is covered by `tools/extract-gaps.ts` (`toolLabel` role).
+		if (nameP && props.some(p => (p.key as AstNode | undefined)?.type === "Identifier" &&
+			["parameters", "inputSchema"].includes(String((p.key as AstNode).name)))) {
+			return;
+		}
 		// A described object with a name is a command/tool entry.
 		if (nameP && descP && (descP.value as AstNode | undefined)?.type === "StringLiteral") {
 			const nm = (nameP.value as AstNode | undefined);
