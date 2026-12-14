@@ -38,7 +38,7 @@
 
 | 命令 | 作用 |
 |---|---|
-| `apply` | 解析目标 → 备份 → 扫描分类 → 改写 → 生成启动器 → 预编译（尽力） |
+| `apply` | 匹配补丁位置或完整分析 → 校验 → 备份并替换 → 后台预编译 |
 | `verify` | 重新解析产物，断言语法完整与各项不变量 |
 | `check` | 只检查不改写；`--code <file>` 检查指定文件（会自动找旁边的原始备份），`--json <file>` 输出机器可读结果 |
 | `report` | 逐键统计命中与落空 |
@@ -50,7 +50,7 @@
 | `anchors` | 全量锚点体检（按 find 在产物中的命中次数与唯一性） |
 | `migrate` | 把旧版本备份目录迁移到共享备份目录 |
 | `native` | 单独重建预编译二进制 |
-| `setup` | 安装脚本的编排入口（restore-then-apply + verify + 值标签断言） |
+| `setup` | 安装脚本的编排入口（apply + 值标签、回退及锚点断言） |
 
 ## 工作原理
 
@@ -198,7 +198,7 @@ bun tools/auto-translate.ts [--accept]              # 单批翻译，结果写 d
 
 ## 预编译字节码二进制
 
-`apply` 末尾把 `runtime/<版本>/cli.js` 编译成 `omp-zh-native`（约 190 MB），
+`apply` 在后台把 `runtime/<版本>/cli.js` 编译成 `omp-zh-native`（约 190 MB），
 启动从约 1.1 秒降到约 0.2 秒。三个硬性约束：
 
 1. `--bytecode` 必须配 `--format=esm`——默认 CJS 不支持产物中 162 处顶层 await，
@@ -206,7 +206,7 @@ bun tools/auto-translate.ts [--accept]              # 单批翻译，结果写 d
 2. 编译的 cwd 必须在侧载目录内，否则 `@oh-my-pi/pi-natives/vcs` 子路径导出解析失败。
 3. 二进制必须比 `cli.js` 新（`-nt`）：`apply` 先删旧二进制，`restore` 一并删除。
 
-失败只打印原因并回退 JS 路径，不让 `apply` 失败。需要 Bun ≥ 1.4.4；
+后台编译失败时记录日志并回退 JS 路径，不让 `apply` 失败。需要 Bun ≥ 1.4.4；
 旧版本编出的二进制会报 `Bun runtime must be >= 1.4.4`，重跑 `bun patch.ts native` 即可。
 
 ## 适配新版 omp 的步骤
@@ -214,7 +214,8 @@ bun tools/auto-translate.ts [--accept]              # 单批翻译，结果写 d
 ```bash
 cd ~/.omp-zh
 ./omp-zh.sh status          # 看当前目标与版本
-./omp-zh.sh apply           # 先跑一次，看哪些锚点失配
+bun patch.ts plan           # 完整分析并校验，生成 plans/<原包 SHA-256>.json.gz，随补丁和词典一同提交
+./omp-zh.sh apply           # 确认复用补丁位置且 SHA-256 一致
 bun patch.ts anchors        # 全量锚点体检：命中次数、是否唯一
 bun tools/translate.ts      # 补译缺口
 ./omp-zh.sh test            # 门禁全绿

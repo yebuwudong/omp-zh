@@ -38,31 +38,14 @@ bun patch.ts probe "某段英文"  # 看这个字符串每处出现的角色与�
 
 ## `apply` 看起来卡住没反应
 
-`apply` 正常耗时约 **60 秒**，其中两段没有输出：
+看到「正在分析原始产物」时，补丁器正在为新的原包、规则或词典生成补丁位置。
+本机约需数秒，校验通过后会缓存结果。首次下载依赖和运行时还受网络速度影响。
 
-| 阶段 | 耗时 | 输出 |
-|---|---|---|
-| 还原旧汉化 + 解析 21 MB 产物 | 0–10 秒 | 几乎没有 |
-| 扫描、分类、改写、锚点适配 | 10–40 秒 | 刷数百行 |
-| 预编译字节码二进制（约 190 MB） | 40–52 秒 | **没有输出** |
-| 断言 + 生成启动器 | 52–60 秒 | 少量 |
-
-在非 TTY 环境（管道、`tee`、部分 IDE 终端）里 stdout 是块缓冲的，整段日志会等到
-结束才一次性吐出，看起来就像卡死。想确认还活着：
-
-```bash
-OMP_ZH_NO_NATIVE=1 ./omp-zh.sh apply   # 跳过 11 秒编译，约 45 秒完成（启动回退到 1.1 秒）
-```
-
-真正可能无限等待的是 `install.sh` 里的 `git pull`（无超时）。网络或凭据卡住时：
-
-```bash
-cd ~/.omp-zh && git pull && ./omp-zh.sh apply
-```
+看到「后台预编译」后即可启动 `omp-zh`。编译进度见 `runtime/<版本>/omp-zh-native.log`。
 
 ## 打补丁后正在运行的 omp 无响应
 
-`apply` 会重建预编译二进制，其 mtime 参与 daemon 的 build stamp 计算，
+当 `apply` 重建预编译二进制时，其 mtime 参与 daemon 的 build stamp 计算，
 于是下次启动会看到 `Upgrading the omp daemon` 并重启共享 daemon，
 正在运行的 TUI 会话可能短暂无响应（停在 `Working...`）。
 
@@ -111,7 +94,7 @@ export OMP_ZH_SRC=/path/to/dist/cli.js   # 或 OMP_PKG=/path/to/package
 ```
 
 备份在 `<omp 安装目录>/dist/.omp-zh-backup/`（多个版本、多份 clone 共用），
-带时间戳，可手工拷回。`apply` 是幂等的：重复执行会先还原再重打，不会叠加。
+带时间戳，可手工拷回。`apply` 是幂等的：产物匹配时跳过重写，更新时从原始备份生成。
 
 ## 临时切英文
 

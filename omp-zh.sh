@@ -17,12 +17,17 @@ if ! command -v bun >/dev/null 2>&1; then
 fi
 
 # 依赖只用于解析产物 AST；缺失时自动补齐（首次运行需要网络）
-if [[ ! -d "$HERE/node_modules/@babel/parser" ]]; then
+if [[ ! -d "$HERE/node_modules/@babel/parser" ||  ! -d "$HERE/node_modules/oxc-parser" ]]; then
 	echo "首次运行：安装依赖……"
 	(cd "$HERE" && bun install --silent) || {
 		echo "依赖安装失败，请手动执行：cd $HERE && bun install" >&2
 		exit 1
 	}
+fi
+
+if [[ "${1:-status}" == apply ]]; then
+	cd "$HERE"
+	exec bun patch.ts setup
 fi
 
 # omp 安装路径由 patch.ts 自行探测（OMP_PKG 可覆盖）。
@@ -38,36 +43,6 @@ run_patch() {
 }
 
 case "${1:-status}" in
-apply)
-	if [[ ! -f "$CLI" ]]; then
-		echo "找不到 omp 产物：$CLI" >&2
-		[[ -n "$CLI_RAW" && "$CLI_RAW" != "$CLI" ]] && echo "（patch.ts path 原始输出：$CLI_RAW）" >&2
-		exit 1
-	fi
-	# 已打补丁时先还原，保证从干净基线重来
-	if grep -q 'var __omp_i18n_d=' "$CLI"; then
-		echo "检测到已有汉化，先还原到原始版本……"
-		run_patch restore
-	fi
-	run_patch apply
-	chmod +x "$CLI"
-	run_patch verify
-	bun tools/test-value-labels.ts
-	bun tools/test-anchors.ts
-	echo
-	# A binary install keeps the official `omp` untouched and puts the Chinese
-	# UI behind `omp-zh`; running plain `omp` then looks like a failed patch.
-	# The sidecar layout is the tell, and patch.ts already linked the launcher
-	# into ~/.local/bin, so point the user at the command that actually works.
-	echo
-	echo "汉化完成。"
-	echo "  启动：omp-zh"
-	if [[ "$CLI" == *"/.omp-zh/runtime/"* ]]; then
-		echo "        （官方 omp 二进制未改动，直接运行 omp 仍是英文）"
-	fi
-	echo "  还原：OMP_ZH=0 omp-zh   或   ./omp-zh.sh restore"
-	echo "  TUI 若已在运行，需退出后重新打开才会加载新界面。"
-	;;
 test)
 	run_patch verify
 	echo

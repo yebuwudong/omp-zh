@@ -64,7 +64,7 @@ if command -v omp >/dev/null 2>&1; then
 fi
 
 # babel/parser 用于解析 23MB 产物；首次安装或依赖缺失时自动补齐。
-if [[ ! -d ./node_modules/@babel/parser ]]; then
+if [[ ! -d ./node_modules/@babel/parser ||  ! -d ./node_modules/oxc-parser ]]; then
 	echo "安装依赖……"
 	bun install --silent || bun install || die "依赖安装失败：cd $DIR && bun install"
 fi

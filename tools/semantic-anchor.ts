@@ -79,8 +79,12 @@ const memberName = (node: AstNode): string | undefined => {
 };
 
 /** Walk every node, calling `visit` with the node and its parent chain. */
-const walk = (root: AstNode, visit: (node: AstNode, parents: AstNode[]) => void): void => {
+const walk = (root: AstNode | AstNode[], visit: (node: AstNode, parents: AstNode[]) => void): void => {
 	const parents: AstNode[] = [];
+	if (Array.isArray(root)) {
+		for (const node of root) visit(node, parents);
+		return;
+	}
 	const rec = (node: AstNode): void => {
 		visit(node, parents);
 		parents.push(node);
@@ -110,11 +114,11 @@ const paramNames = (params: unknown): (string | undefined)[] =>
  * Covers class methods, object methods, and function declarations, because
  * upstream moves the same helper between all three shapes across releases.
  */
-export const findMethods = (code: string, names: readonly string[]): MethodSite[] => {
+export const findMethods = (code: string, names: readonly string[], root?: AstNode | AstNode[]): MethodSite[] => {
 	const wanted = new Set(names);
-	let ast: AstNode;
+	let ast: AstNode | AstNode[];
 	try {
-		ast = parse(code, { sourceType: "module", errorRecovery: true, plugins: ["typescript"] }) as unknown as AstNode;
+		ast = root ?? parse(code, { sourceType: "module", errorRecovery: true, plugins: ["typescript"] }) as unknown as AstNode;
 	} catch {
 		return [];
 	}
@@ -181,7 +185,7 @@ export const findMethods = (code: string, names: readonly string[]): MethodSite[
  */
 const isForwardingShell = (code: string, site: MethodSite): boolean => {
 	const body = code.slice(site.bodyStart, site.bodyEnd);
-	let ast: AstNode;
+	let ast: AstNode | AstNode[];
 	try {
 		ast = parse(`(function(){${body.slice(1)})`, { sourceType: "module", errorRecovery: true }) as unknown as AstNode;
 	} catch {
@@ -245,8 +249,9 @@ export interface SinkRewrite {
 export const planSink = (
 	code: string,
 	spec: SinkSpec,
+	root?: AstNode | AstNode[],
 ): { ok: true; rewrites: SinkRewrite[] } | { ok: false; error: string } => {
-	const sites = findMethods(code, spec.methods);
+	const sites = findMethods(code, spec.methods, root);
 	const rewrites: SinkRewrite[] = [];
 	for (const wanted of spec.methods) {
 		const hits = sites.filter(s => s.name === wanted);
@@ -313,10 +318,11 @@ export const planToneTable = (
 	code: string,
 	spec: ToneTableSpec,
 	wrap: string,
+	root?: AstNode | AstNode[],
 ): { ok: true; rewrites: ToneTableRewrite[] } | { ok: false; error: string } => {
-	let ast: AstNode;
+	let ast: AstNode | AstNode[];
 	try {
-		ast = parse(code, { sourceType: "module", errorRecovery: true, plugins: ["typescript"] }) as unknown as AstNode;
+		ast = root ?? parse(code, { sourceType: "module", errorRecovery: true, plugins: ["typescript"] }) as unknown as AstNode;
 	} catch {
 		return { ok: false, error: "bundle failed to parse" };
 	}

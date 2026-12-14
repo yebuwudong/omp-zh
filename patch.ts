@@ -43,7 +43,11 @@
  *   bun patch.ts path      print the resolved omp cli.js location
  */
 
+import type { TextMatches } from "./tools/anchor-worker";
+import { auditSource } from "./tools/audit.mjs";
+import { parseSync, visitorKeys } from "oxc-parser";
 import { parse } from "@babel/parser";
+import { spawn } from "node:child_process";
 import * as crypto from "node:crypto";
 import { existsSync, readdirSync, realpathSync } from "node:fs";
 import * as os from "node:os";
@@ -408,14 +412,16 @@ const newerVersion = (a: string, b: string): boolean => {
  * Best-effort by design: any failure leaves the JS path working, because a
  * slower Chinese UI beats no Chinese UI.
  */
-const compileNative = async (cli: string, version: string): Promise<string | undefined> => {
+const compileNative = async (cli: string, version: string, expectedHash?: string): Promise<string | undefined> => {
 	if (process.env.OMP_ZH_NO_NATIVE === "1") return undefined;
 	// Windows CMD launchers use the JS runtime, so compiling here adds no benefit.
 	if (IS_WINDOWS) {
 		console.error("Windows 启动器使用 Bun 直接运行 JS，跳过可选字节码预编译。");
 		return undefined;
 	}
-	const out = nativeBinaryPath(version);
+	const destination = nativeBinaryPath(version);
+	const out = `${destination}.${process.pid}.tmp`;
+	const sourceHash = expectedHash ?? sha256(await readBundle(cli));
 	// cwd must be inside the sidecar so `bun build` resolves the package's own
 	// dependencies (`@oh-my-pi/pi-natives/vcs` and friends); from an unrelated
 	// directory the build dies with "Could not resolve".
@@ -439,7 +445,7 @@ const compileNative = async (cli: string, version: string): Promise<string | und
 	if (assets.length === 0) {
 		console.error("警告：产物目录没有可嵌入的静态资源，编译产物可能只能用于 --version");
 	}
-	console.error(`正在预编译字节码二进制（含 ${assets.length} 个静态资源，约 6 秒）：${out} …`);
+	console.error(`正在预编译字节码二进制（含 ${assets.length} 个静态资源）：${out} …`);
 	// The compiled binary embeds the bun that built it, and the sidecar aborts
 	// on a bun older than its engine floor. So the build must run with a bun
 	// that satisfies the floor, not with whatever `bun` is on PATH.
@@ -449,6 +455,7 @@ const compileNative = async (cli: string, version: string): Promise<string | und
 		{ cwd, stdout: "ignore", stderr: "pipe" },
 	);
 	if (proc.exitCode !== 0 || !existsSync(out)) {
+		await fs.rm(out, { force: true });
 		const why = proc.stderr.toString().trim().split("\n").pop() ?? `exit ${proc.exitCode}`;
 		console.error(`预编译失败，继续使用 JS 路径（启动稍慢）：${why}`);
 		return undefined;
@@ -474,8 +481,14 @@ const compileNative = async (cli: string, version: string): Promise<string | und
 		}
 		console.error(`原生插件 → ${nativesDir}（${addon.length} 个）`);
 	}
-	console.error(`已生成字节码二进制：${out}`);
-	return out;
+	// A restore or another patch may have replaced cli.js during the build.
+	if (sha256(await readBundle(cli)) !== sourceHash) {
+		await fs.rm(out, { force: true });
+		return undefined;
+	}
+	await fs.rename(out, destination);
+	console.error(`已生成字节码二进制：${destination}`);
+	return destination;
 };
 
 /**
@@ -975,18 +988,6 @@ interface AstNode {
 
 const isAstNode = (v: unknown): v is AstNode =>
 	typeof v === "object" && v !== null && typeof (v as { type?: unknown }).type === "string";
-
-const childrenOf = (node: AstNode): AstNode[] => {
-	const out: AstNode[] = [];
-	for (const k of Object.keys(node)) {
-		if (k === "start" || k === "end" || k === "loc" || k === "range" || k === "leadingComments" || k === "trailingComments") continue;
-		const v = node[k];
-		if (Array.isArray(v)) {
-			for (const c of v) if (isAstNode(c)) out.push(c);
-		} else if (isAstNode(v)) out.push(v);
-	}
-	return out;
-};
 
 const nameOf = (node: AstNode | undefined): string =>
 	node === undefined ? "" : String(node.name ?? "");
@@ -2091,7 +2092,7 @@ const classifyLiteral = (node: AstNode, parents: AstNode[]): Classified => {
 			}
 		}
 		if (parent.type === "SwitchCase" && parent.test === node) return { role: "logic", via: "switch" };
-		if (parent.type === "MemberExpression" && parent.computed && parent.property === node) return { role: "logic", via: "computedMember" };
+		if (parent.type === "MemberExpression" && !parent.optional && parent.computed && parent.property === node) return { role: "logic", via: "computedMember" };
 		if (parent.type === "NewExpression" && nameOf(parent.callee as AstNode | undefined) === "RegExp") return { role: "logic", via: "regexp" };
 		if (parent.type === "BinaryExpression" && typeof parent.operator === "string" && CMP_OPS[parent.operator] &&
 			(parent.left === node || parent.right === node)) {
@@ -2238,6 +2239,8 @@ interface TemplateSite {
 }
 
 interface ScanOutcome {
+	blocks: BlockRewrite[];
+	semantic: AstNode[];
 	occurrences: Map<string, Occurrence[]>;
 	totalLiterals: number;
 	dictMatched: number;
@@ -2259,7 +2262,7 @@ interface GroupSites {
 	arrayStarts: Set<number>;
 }
 
-const findGroupSites = (ast: AstNode): GroupSites => {
+const groupCollector = () => {
 	const propStarts = new Set<number>();
 	const arrayStarts = new Set<number>();
 
@@ -2303,10 +2306,8 @@ const findGroupSites = (ast: AstNode): GroupSites => {
 				}
 			}
 		}
-		for (const child of childrenOf(node)) visit(child);
 	};
-	visit(ast);
-	return { propStarts, arrayStarts };
+	return { visit, propStarts, arrayStarts };
 };
 
 /**
@@ -2512,10 +2513,37 @@ const rewriteTemplate = (
 	return translated.length === 0 ? null : { replace: out, quasis: translated };
 };
 
-const scanBundle = (code: string, dict: Record<string, string>): ScanOutcome => {
-	const ast = parse(code, { sourceType: "module", errorRecovery: true }) as unknown as AstNode;
+const parseBundle = (code: string) => {
+	const result = parseSync("cli.js", code, { sourceType: "module", preserveParens: false });
+	if (result.errors.length) throw new Error(result.errors[0].message);
+	return result.program as unknown as AstNode;
+};
+
+// Normalize ESTree nodes before classifying their children. The classifiers
+// inspect siblings and compare references, so retain the original objects.
+const normalize = (node: AstNode): void => {
+	switch (node.type) {
+		case "Literal":
+			if (typeof node.value === "string") node.type = "StringLiteral";
+			break;
+		case "Property":
+			node.type = node.method || node.kind !== "init" ? "ObjectMethod" : "ObjectProperty";
+			break;
+		case "MethodDefinition":
+			node.type = (node.key as AstNode).type === "PrivateIdentifier" ? "ClassPrivateMethod" : "ClassMethod";
+			break;
+		case "PropertyDefinition":
+			node.type = (node.key as AstNode).type === "PrivateIdentifier" ? "ClassPrivateProperty" : "ClassProperty";
+			break;
+	}
+};
+
+const scanBundle = (code: string, dict: Record<string, string>, ast = parseBundle(code)): ScanOutcome => {
 	const occurrences = new Map<string, Occurrence[]>();
-	const groups = findGroupSites(ast);
+	const groups = groupCollector();
+	const blocks: BlockRewrite[] = [];
+	const collectBlock = blockCollector(dict, blocks);
+	const semantic: AstNode[] = [];
 	let totalLiterals = 0;
 	let dictMatched = 0;
 	const templateSites: TemplateSite[] = [];
@@ -2591,11 +2619,66 @@ const scanBundle = (code: string, dict: Record<string, string>): ScanOutcome => 
 				occurrences.set(value, list);
 			}
 		}
-		for (const child of childrenOf(node)) visit(child, [...parents, node]);
 	};
-	visit(ast, []);
-
-	return { occurrences, totalLiterals, dictMatched, templateSites };
+	const parents: AstNode[] = [];
+	const walk = (node: AstNode): void => {
+		normalize(node);
+		let keys: readonly string[];
+		switch (node.type) {
+			case "StringLiteral":
+				collectBlock(node);
+				visit(node, parents);
+				return;
+			case "Identifier": case "Literal": case "PrivateIdentifier": case "TemplateElement": return;
+			case "ObjectExpression":
+				for (const prop of node.properties as AstNode[]) {
+					normalize(prop);
+					if (prop.key) normalize(prop.key as AstNode);
+					const value = prop.value as AstNode | undefined;
+					if (value?.type === "ArrayExpression") {
+						for (const item of value.elements as AstNode[]) if (item) normalize(item);
+					}
+				}
+				semantic.push(node);
+				if (parents.length) groups.visit(parents[parents.length - 1]);
+				keys = ["properties"];
+				break;
+			case "ArrayExpression":
+				for (const item of node.elements as AstNode[]) if (item) normalize(item);
+				keys = ["elements"];
+				break;
+			case "ObjectProperty": case "ClassProperty": case "ClassPrivateProperty":
+				if (node.value) normalize(node.value as AstNode);
+				if (node.type === "ObjectProperty" && (node.value as AstNode).type === "StringLiteral") groups.visit(node);
+				keys = ["key", "value"];
+				break;
+			case "ObjectMethod": case "ClassMethod": case "ClassPrivateMethod": {
+				const fn = node.value as AstNode;
+				node.params = fn.params;
+				node.body = fn.body;
+				semantic.push(node);
+				keys = ["key", "params", "body"];
+				break;
+			}
+			default:
+				if (node.type === "VariableDeclarator" || node.type === "FunctionDeclaration") semantic.push(node);
+				if (node.type === "TemplateLiteral") {
+					collectBlock(node);
+					visit(node, parents);
+				}
+				keys = visitorKeys[node.type as keyof typeof visitorKeys];
+		}
+		parents.push(node);
+		for (const key of keys) {
+			const value = node[key];
+			if (Array.isArray(value)) {
+				for (const child of value) if (child) walk(child);
+			} else if (value) walk(value as AstNode);
+		}
+		parents.pop();
+	};
+	walk(ast);
+	return { occurrences, totalLiterals, dictMatched, templateSites, blocks, semantic };
 };
 
 // ── decision ────────────────────────────────────────────────────────────────
@@ -2745,9 +2828,7 @@ interface BlockRewrite {
  * out; subcommand examples (`# comment` + command) clear it on the comment
  * line alone.
  */
-const findBlocks = (code: string, dict: Record<string, string>): BlockRewrite[] => {
-	const ast = parse(code, { sourceType: "module", errorRecovery: true }) as unknown as AstNode;
-	const blocks: BlockRewrite[] = [];
+const blockCollector = (dict: Record<string, string>, blocks: BlockRewrite[]) => {
 
 	/** Cooked text of a node that is a single literal, or null. */
 	const literalText = (node: AstNode): string | null => {
@@ -2780,10 +2861,8 @@ const findBlocks = (code: string, dict: Record<string, string>): BlockRewrite[] 
 				}
 			}
 		}
-		for (const child of childrenOf(node)) visit(child);
 	};
-	visit(ast);
-	return blocks;
+	return visit;
 };
 
 // ── commands ────────────────────────────────────────────────────────────────
@@ -2845,9 +2924,8 @@ const report = async (): Promise<void> => {
 	const usePristine = installed.includes(`var ${DICT_VAR}=`) && pristine !== null;
 	const code = await Bun.file(usePristine ? pristine as string : CLI_PATH).text();
 	if (usePristine) console.log(`(installed bundle is patched — reporting on ${path.basename(pristine as string)})\n`);
-	const { occurrences, totalLiterals, dictMatched, templateSites } = scanBundle(code, dict);
+	const { occurrences, totalLiterals, dictMatched, templateSites, blocks } = scanBundle(code, dict);
 	const verdicts = decideAll(occurrences, dict);
-	const blocks = findBlocks(code, dict);
 
 	const trans = verdicts.filter(v => v.translate.length > 0);
 	const skipped = verdicts.filter(v => v.translate.length === 0);
@@ -2946,7 +3024,7 @@ interface AnchorPlan {
 	adapted: { name: string; detail: string }[];
 }
 
-const planAnchors = (code: string, occurrences: Map<string, Occurrence[]>, verdicts: KeyVerdict[]): AnchorPlan => {
+const planAnchors = (code: string, occurrences: Map<string, Occurrence[]>, verdicts: KeyVerdict[], ast: AstNode[], matches?: Map<string, ReturnType<typeof resolveAnchor>>): AnchorPlan => {
 	const anchorOps: AnchorPlan["anchorOps"] = [];
 	const obsoleteAnchors: string[] = [];
 	const rescuedKeys = new Set<string>();
@@ -2966,8 +3044,8 @@ const planAnchors = (code: string, occurrences: Map<string, Occurrence[]>, verdi
 	const semanticSuperseded = new Set<string>();
 	for (const semantic of SEMANTIC_ANCHORS) {
 		const planned = semantic.kind === "sink"
-			? planSink(code, { methods: semantic.methods, param: semantic.param, wrap: FN_FRAG })
-			: planToneTable(code, { entries: semantic.entries }, FN_FRAG);
+			? planSink(code, { methods: semantic.methods, param: semantic.param, wrap: FN_FRAG }, ast)
+			: planToneTable(code, { entries: semantic.entries }, FN_FRAG, ast);
 		if (!planned.ok) {
 			console.warn(`semantic anchor skipped: ${semantic.name} (${planned.error})`);
 			continue;
@@ -2997,7 +3075,10 @@ const planAnchors = (code: string, occurrences: Map<string, Occurrence[]>, verdi
 			obsoleteAnchors.push(patch.name);
 			continue;
 		}
-		const hits = resolveAnchor(code, patch);
+		const anchorStart = performance.now();
+		const hits = matches?.get(patch.name) ?? resolveAnchor(code, patch);
+		if (process.env.OMP_ZH_PROFILE === "1" && performance.now() - anchorStart > 100)
+			console.error(`  [profile] anchor ${patch.name}: ${(performance.now() - anchorStart).toFixed(0)}ms`);
 		if (hits.length === 0) {
 			// A missing span is not always a regression: upstream may have
 			// refactored the call site into a display property the scan already
@@ -3054,19 +3135,56 @@ const planAnchors = (code: string, occurrences: Map<string, Occurrence[]>, verdi
 	return { anchorOps, obsoleteAnchors, rescuedKeys, rescuedAnchors, rescuedOps, adapted };
 };
 
-const apply = async (): Promise<void> => {
-	await migrateBackups();
-	const dict = await loadDict();
-	const code = await readBundle(CLI_PATH);
-	if (code.includes(`var ${DICT_VAR}=`)) {
-		throw new Error(
-			`bundle already patched (found ${DICT_VAR}); run \`bun patch.ts restore\` first`,
-		);
+/**
+ * Phase timer for `OMP_ZH_PROFILE=1`.
+ *
+ * First-time analysis of a bundle is the only slow path left (a cached plan
+ * replays in about a second), and "slow" was never attributed to a phase, so
+ * every optimisation started from a guess. Phases are timed independently and
+ * printed to stderr, leaving stdout (which `path` and the launcher parse)
+ * untouched.
+ */
+const phase = <T>(label: string, fn: () => T): T => {
+	if (process.env.OMP_ZH_PROFILE !== "1") return fn();
+	const start = performance.now();
+	try {
+		return fn();
+	} finally {
+		console.error(`  [profile] ${label}: ${(performance.now() - start).toFixed(0)}ms`);
 	}
-const { occurrences, templateSites } = scanBundle(code, dict);
-	const verdicts = decideAll(occurrences, dict);
-	const blocks = findBlocks(code, dict);
-	const ops = collectOps(verdicts, blocks);
+};
+
+/** Absolute offsets in the original bundle. */
+type PlanOp = {
+	start: number;
+	end: number;
+	wrap: string | null;
+	kind: "literal" | "template" | "anchor";
+	name?: string;
+	replace?: string;
+	adapted?: string;
+};
+
+const buildPlan = async (code: string, dict: Record<string, string>) => {
+	const worker = new Worker(path.join(WORK, "tools/anchor-worker.ts"));
+	const pending = new Promise<TextMatches>((resolve, reject) => {
+		worker.onmessage = event => resolve(event.data);
+		worker.onerror = event => reject(new Error(event.message));
+		worker.postMessage({ code, patches: ANCHOR_PATCHES, dict, wrap: FN });
+	});
+	try {
+		const ast = phase("parse", () => parseBundle(code));
+		const scan = phase("scan", () => scanBundle(code, dict, ast));
+		return assemblePlan(code, dict, scan, await pending);
+	} finally {
+		worker.terminate();
+	}
+};
+
+const assemblePlan = (code: string, dict: Record<string, string>, scan: ScanOutcome, text: TextMatches) => {
+	const { occurrences, templateSites, blocks, semantic } = scan;
+	const verdicts = phase("decide", () => decideAll(occurrences, dict));
+	const ops = phase("collect", () => collectOps(verdicts, blocks));
 
 	// Anchor rewrites target exact upstream spans the scan cannot reach
 	// (panel titles passed verbatim to `oi`/`QM`/`super`, the compact row's
@@ -3076,72 +3194,9 @@ const { occurrences, templateSites } = scanBundle(code, dict);
 	// wildcard matcher in tools/loose-anchor.ts captures the new spellings and
 	// rewrites the replacement on the fly, so an upgrade no longer needs a
 	// hand-edited anchor.
-	const { anchorOps, obsoleteAnchors, rescuedKeys, rescuedAnchors, rescuedOps, adapted: adaptedAnchors } = planAnchors(code, occurrences, verdicts);
+	const { anchorOps, obsoleteAnchors, rescuedKeys, rescuedAnchors, rescuedOps } = phase("anchors", () => planAnchors(code, occurrences, verdicts, semantic, text.matches));
 
-	// Concatenated hints are invisible to the literal scan; wrap those templates
-	// so the runtime fragment translator can finish the job.
-	const { ops: tmplOps, missing: tmplMissing } = locateTemplates(code);
-	for (const missing of tmplMissing) console.warn(`template target skipped: ${missing}`);
-
-	// Styled inline spans: `{s:"muted",t:"navigate"}`.
-	//
-	// `t` is already a display key, but these values are lowercase words
-	// (`navigate`, `select`, `cancel`) and the same literal also appears in
-	// protocol positions — `"sec-fetch-mode":"navigate"` in the browser headers,
-	// `new Event("navigate")`, `"popstate"` dispatch. One protocol occurrence
-	// bans the key wholesale, so the hint bar rendered half in English while the
-	// dictionary had every translation.
-	//
-	// A `{s:…,t:…}` pair is unambiguous: `s` is a style name, so this object is a
-	// rendered span. Wrap those and nothing else.
-	const spanOps: { start: number; end: number; wrap: string | null; kind: "literal"; name?: string }[] = [];
-	for (const m of code.matchAll(/\{s:"[a-z][a-z ]*",t:"((?:[^"\\]|\\.){1,80})"\}/g)) {
-		const raw = m[1];
-		if (!/[A-Za-z]{2,}/.test(raw)) continue;
-		const prefixLen = m[0].indexOf('t:"') + 't:"'.length;
-		const start = (m.index ?? 0) + prefixLen;
-		spanOps.push({ start, end: start + raw.length, wrap: FN as string | null, kind: "literal", name: `span:${raw}` });
-	}
-	if (spanOps.length > 0) console.log(`styled span literals: ${spanOps.length} site(s)`);
-
-	// Panel/table headings spelled as a bare `head:"Word"`.
-	//
-	// These are single words, so the scan classifies them as data tokens, and
-	// the same string almost always appears somewhere else in the bundle as a
-	// protocol value — one such occurrence bans the key wholesale and the
-	// heading stays English (`/hotkeys` Key/Action, usage/pause/agent panels).
-	// `head:` is unambiguous though: in this bundle it is always a rendered
-	// heading, never a lookup key. Wrapping the literal is therefore safe and
-	// needs no anchor per heading, so new panels are covered automatically.
-	// Settings option labels (`options:[{value:"unicode",label:"Unicode"}]`).
-	//
-	// The scan wraps most of them, but a label whose literal also appears in a
-	// data position elsewhere (a provider id, a wire token) gets banned wholesale
-	// and the row then renders the raw value: `符号预设  Unicode`. `label` inside
-	// an `options:` array is unambiguously a display string, so wrap it
-	// regardless of what the key does elsewhere.
-	const optionLabelOps: { start: number; end: number; wrap: string | null; kind: "literal"; name?: string }[] = [];
-	for (const m of code.matchAll(/options:\[((?:\{[^{}]*\},?)+)\]/g)) {
-		const blockStart = (m.index ?? 0) + m[0].indexOf(m[1]);
-		const block = m[1];
-		for (const lm of block.matchAll(/(?<![A-Za-z0-9_$])label:"((?:[^"\\]|\\.){1,80})"/g)) {
-			const text = lm[1];
-			if (!Object.hasOwn(dict, text)) continue;
-			if (!/[A-Za-z]{2,}/.test(text)) continue;
-			const start = blockStart + (lm.index ?? 0) + "label:".length;
-			optionLabelOps.push({ start, end: start + lm[0].length - "label:".length, wrap: FN as string | null, kind: "literal", name: `option:${text}` });
-		}
-	}
-	if (optionLabelOps.length > 0) console.log(`option labels: ${optionLabelOps.length} site(s)`);
-
-	const headOps: { start: number; end: number; wrap: string | null; kind: "literal"; name?: string }[] = [];
-	for (const m of code.matchAll(/(?<![A-Za-z0-9_$])head:"((?:[A-Za-z][A-Za-z \/&'-]{0,40}))"/g)) {
-		const text = m[1];
-		if (!Object.hasOwn(dict, text)) continue;
-		const start = (m.index ?? 0) + "head:".length;
-		headOps.push({ start, end: start + m[0].length - "head:".length, wrap: FN as string | null, kind: "literal", name: `head:${text}` });
-	}
-	if (headOps.length > 0) console.log(`head literals: ${headOps.length} site(s)`);
+	const { tmplOps, headOps, spanOps, optionLabelOps } = text;
 
 	// Overlaps are resolved by span size: the widest span wins and everything
 	// nested inside it is dropped. A template wrapper therefore beats the
@@ -3150,6 +3205,69 @@ const { occurrences, templateSites } = scanBundle(code, dict);
 	// call would only cover one piece of it. Anchors outrank both: they are
 	// exact upstream spans, so a scan op colliding with one is the heuristic
 	// hit and gets dropped.
+	const allOps: PlanOp[] = [
+		...anchorOps,
+		...ops.map(o => ({ start: o.start, end: o.end, wrap: (o.key === "<block>" ? FN_BLOCK : FN) as string | null, kind: "literal" as const })),
+		...rescuedOps.map(o => ({ start: o.start, end: o.end, wrap: FN as string | null, kind: "literal" as const })),
+		...tmplOps.map(o => ({ start: o.start, end: o.end, wrap: FN_FRAG as string | null, kind: "template" as const })),
+		...headOps,
+		...spanOps,
+		...optionLabelOps,
+		// Generic scan result: every display-position template (direct property
+		// values and getter returns alike) wraps whole. Ranked below anchors — an
+		// exact anchor span still wins on collision.
+		...templateSites.map(o => ({ start: o.start, end: o.end, wrap: FN_FRAG as string | null, kind: "template" as const })),
+	];
+	allOps.sort((a, b) => a.start - b.start || b.end - a.end);
+	const kept: typeof allOps = [];
+	for (const op of allOps) {
+		// Only the last accepted span can overlap the next sorted span.
+		const clash = kept.at(-1);
+		if (clash && op.start < clash.end && clash.start < op.end) {
+			if (op.kind === "anchor") {
+				// should be impossible: anchors are checked for internal overlap below
+				throw new Error(`anchor overlap: ${op.name} vs ${clash.kind} @${op.start}`);
+			}
+			if (clash.kind === "anchor") {
+				console.warn(`overlap resolved: dropped ${op.kind} @${op.start}..${op.end} (anchor ${clash.name})`);
+				continue;
+			}
+			// equal spans: the literal rewrite carries the exact translation
+			if (op.start === clash.start && op.end === clash.end && op.kind === "literal") {
+				kept[kept.length - 1] = op;
+				continue;
+			}
+			const dropped = op.end - op.start <= clash.end - clash.start ? op : clash;
+			if (dropped === clash) kept.pop();
+			console.warn(`overlap resolved: dropped ${dropped.kind} @${dropped.start}..${dropped.end}`);
+			if (dropped === op) continue;
+		}
+		kept.push(op);
+	}
+	kept.sort((a, b) => a.start - b.start);
+	for (let i = 1; i < kept.length; i++) {
+		if (kept[i].start < kept[i - 1].end) {
+			throw new Error(`unresolved overlap at ${kept[i].start}: ${kept[i].kind} vs ${kept[i - 1].kind}`);
+		}
+	}
+
+	const metadata = {
+		keys: verdicts.filter(v => v.translate.length > 0).map(v => ({ key: v.key, zh: v.zh, occ: v.translate.length, reason: v.reason })),
+		blocks: blocks.map(b => ({ start: b.start, end: b.end, hits: b.hits, lines: b.lines })),
+		anchors: anchorOps.map(a => ({ name: a.name, start: a.start, len: a.end - a.start, adapted: a.adapted ?? null, replace: a.replace })),
+		obsoleteAnchors,
+		rescuedAnchors,
+		rescuedKeys: [...rescuedKeys],
+		valueLabels: Object.keys(VALUE_LABELS).length,
+		ops: ops.length,
+	};
+	return { kept, metadata, derived: {} as Record<string, string> };
+};
+
+type PatchPlan = ReturnType<typeof assemblePlan>;
+
+const renderPatch = (code: string, dict: Record<string, string>, plan: PatchPlan, replay = false) => {
+	const { kept, derived: pieces } = plan;
 	// Static pieces a rewritten template may ask about are derived here — before
 	// the rewrite pass — because a piece is only worth wrapping when it resolves.
 	// Deriving needs the old piece-wise pass: the dictionary stores sentences
@@ -3160,17 +3278,37 @@ const { occurrences, templateSites } = scanBundle(code, dict);
 	// about: the wrapped call sites AND the static pieces of rewritten templates
 	// (those never existed as standalone literals, so the scan cannot see them).
 	// Banned keys are inert because no call site references them.
-	const runtimeDict: Record<string, string> = { ...dict };
-	const bakedFrags: Record<string, string> = { ...runtimeDict };
+	const bakedFrags: Record<string, string> = { ...dict, ...pieces };
 	const fragEntries = Object.entries(dict)
 		.filter(([en]) => !FORBIDDEN_KEYS.has(en) && !en.includes("{") && en.length >= 6 && /\s/.test(en))
 		// Longest match first: `Type to search` must win before `to search`.
 		.sort((a, b) => b[0].length - a[0].length);
+	// Look up possible matches by their first six characters. Re-scan after
+	// each substitution because a translation may introduce another match.
+	const prefixes = new Map<string, number[]>();
+	for (let index = 0; index < fragEntries.length; index++) {
+		const prefix = fragEntries[index][0].slice(0, 6);
+		const list = prefixes.get(prefix) ?? [];
+		list.push(index);
+		prefixes.set(prefix, list);
+	}
 	const fragPass = (text: string): string => {
 		let s = text;
-		for (const [en, zh] of fragEntries) {
+		let next = 0;
+		while (next < fragEntries.length) {
+			let best = fragEntries.length;
+			for (let pos = 0; pos <= s.length - 6; pos++) {
+				const candidates = prefixes.get(s.slice(pos, pos + 6));
+				if (!candidates) continue;
+				for (const index of candidates) {
+					if (index >= best) break;
+					if (index >= next && s.startsWith(fragEntries[index][0], pos)) best = index;
+				}
+			}
+			if (best === fragEntries.length) break;
+			next = best + 1;
+			const [en, zh] = fragEntries[best];
 			let at = s.indexOf(en);
-			if (at === -1) continue;
 			let out = "";
 			let from = 0;
 			// Whole-token matches only. `Run` inside `Runs` or `expected` inside
@@ -3187,10 +3325,11 @@ const { occurrences, templateSites } = scanBundle(code, dict);
 		}
 		return s;
 	};
-	const bakedCount = { exact: 0, derived: 0 };
+	const bakedCount = { exact: 0, derived: Object.keys(pieces).length };
 	/** Translation for a static piece, baking it on first use. */
 	const resolvePiece = (piece: string): string | undefined => {
 		if (Object.hasOwn(bakedFrags, piece)) return bakedFrags[piece];
+		if (replay) return undefined;
 		const derived = fragPass(piece);
 		if (derived === piece) return undefined;
 		// Half-translated output (`un应为 token …`) is worse than English: the
@@ -3198,55 +3337,11 @@ const { occurrences, templateSites } = scanBundle(code, dict);
 		const before = (piece.match(/[A-Za-z]/g) ?? []).length;
 		const after = (derived.match(/[A-Za-z]/g) ?? []).length;
 		if (before === 0 || 1 - after / before < 0.5) return undefined;
+		pieces[piece] = derived;
 		bakedFrags[piece] = derived;
 		bakedCount.derived++;
 		return derived;
 	};
-
-	const allOps: { start: number; end: number; wrap: string | null; kind: "literal" | "template" | "anchor"; name?: string; replace?: string }[] = [
-		...anchorOps,
-		...ops.map(o => ({ start: o.start, end: o.end, wrap: (o.key === "<block>" ? FN_BLOCK : FN) as string | null, kind: "literal" as const })),
-		...rescuedOps.map(o => ({ start: o.start, end: o.end, wrap: FN as string | null, kind: "literal" as const })),
-		...tmplOps.map(o => ({ start: o.start, end: o.end, wrap: FN_FRAG as string | null, kind: "template" as const })),
-		...headOps,
-		...spanOps,
-		...optionLabelOps,
-		// Generic scan result: every display-position template (direct property
-		// values and getter returns alike) wraps whole. Ranked below anchors — an
-		// exact anchor span still wins on collision.
-		...templateSites.map(o => ({ start: o.start, end: o.end, wrap: FN_FRAG as string | null, kind: "template" as const })),
-	];
-	allOps.sort((a, b) => a.start - b.start || b.end - a.end);
-	const kept: typeof allOps = [];
-	for (const op of allOps) {
-		const clash = kept.find(k => op.start < k.end && k.start < op.end);
-		if (clash) {
-			if (op.kind === "anchor") {
-				// should be impossible: anchors are checked for internal overlap below
-				throw new Error(`anchor overlap: ${op.name} vs ${clash.kind} @${op.start}`);
-			}
-			if (clash.kind === "anchor") {
-				console.warn(`overlap resolved: dropped ${op.kind} @${op.start}..${op.end} (anchor ${clash.name})`);
-				continue;
-			}
-			// equal spans: the literal rewrite carries the exact translation
-			if (op.start === clash.start && op.end === clash.end && op.kind === "literal") {
-				kept.splice(kept.indexOf(clash), 1, op);
-				continue;
-			}
-			const dropped = op.end - op.start <= clash.end - clash.start ? op : clash;
-			if (dropped === clash) kept.splice(kept.indexOf(clash), 1);
-			console.warn(`overlap resolved: dropped ${dropped.kind} @${dropped.start}..${dropped.end}`);
-			if (dropped === op) continue;
-		}
-		kept.push(op);
-	}
-	kept.sort((a, b) => a.start - b.start);
-	for (let i = 1; i < kept.length; i++) {
-		if (kept[i].start < kept[i - 1].end) {
-			throw new Error(`unresolved overlap at ${kept[i].start}: ${kept[i].kind} vs ${kept[i - 1].kind}`);
-		}
-	}
 
 	const parts: string[] = [];
 	let cursor = 0;
@@ -3339,11 +3434,107 @@ const { occurrences, templateSites } = scanBundle(code, dict);
 	const anchor = out.startsWith("#!") ? out.indexOf("\n") + 1 : 0;
 	out = out.slice(0, anchor) + runtime + out.slice(anchor);
 
-	const verifyScan = scanBundle(out, dict);
-	const residual = [...verifyScan.occurrences.values()].flat().filter(o => /[\u4e00-\u9fff]/.test(o.key)).length;
-	console.log(`sanity: re-scan found ${residual} residual CJK-bearing keys in dict matches (expect 0)`);
+	return out;
+};
 
-	const codeHash = sha256(code);
+const planPath = (hash: string) => path.join(WORK, "plans", `${hash}.json.gz`);
+
+// A shipped plan is usable only for the exact original, rules and dictionary
+// that passed verification. Replaying it must reproduce the entire output.
+const planSignature = async (dict: Record<string, string>) => {
+	const sources = ["patch.ts", "tools/semantic-anchor.ts", "tools/patch-templates.ts", "tools/sql-guard.ts", "tools/loose-anchor.ts", "tools/anchor-worker.ts", "tools/audit.mjs"];
+	const hashes = await Promise.all(sources.map(async file => sha256(await Bun.file(path.join(WORK, file)).text())));
+	return sha256(JSON.stringify([hashes, dict]));
+};
+
+type VerifiedPlan = { signature: string; before: string; after: string; plan: PatchPlan };
+
+const readPlan = async (file: string, signature: string): Promise<VerifiedPlan | undefined> => {
+	try {
+		const bytes = await Bun.file(file).bytes();
+		const saved = JSON.parse(new TextDecoder().decode(Bun.gunzipSync(bytes))) as VerifiedPlan;
+		if (saved.signature === signature && Array.isArray(saved.plan.kept)) return saved;
+	} catch { /* Missing or damaged plans are rebuilt from the original. */ }
+};
+
+const savePlan = async (file: string, bytes: Uint8Array) => {
+	await fs.mkdir(path.dirname(file), { recursive: true });
+	const temp = `${file}.${process.pid}.tmp`;
+	await Bun.write(temp, bytes);
+	await fs.rename(temp, file);
+};
+
+const prepareNative = async () => {
+	if (TARGET.kind !== "sidecar" || !TARGET.version || IS_WINDOWS) return;
+	const binary = nativeBinaryPath(TARGET.version);
+	const stat = await fs.stat(binary).catch(() => null);
+	if (stat && stat.size > 1_000_000 && stat.mtimeMs > (await fs.stat(CLI_PATH)).mtimeMs && await looksLikeNativeBinary(binary)) return;
+	if (stat) await fs.rm(binary, { force: true });
+	if (process.env.OMP_ZH_NO_NATIVE === "1") return;
+	const log = await fs.open(`${binary}.log`, "a");
+	try {
+		const child = spawn(process.execPath, [import.meta.path, "native-worker", TARGET.version], {
+			detached: true, stdio: ["ignore", log.fd, log.fd], env: { ...process.env, OMP_PKG: CLI_PATH },
+		});
+		child.on("error", error => console.warn("后台编译启动失败", error));
+		child.unref();
+		console.log(`汉化已可用，后台预编译日志：${binary}.log`);
+	} finally {
+		await log.close();
+	}
+};
+
+const apply = async (): Promise<void> => {
+	await migrateBackups();
+	const dict = await loadDict();
+	const signature = await planSignature(dict);
+	const localPlan = path.join(BACKUP_DIR, "plan.json.gz");
+	let code = await readBundle(CLI_PATH);
+	let codeHash = sha256(code);
+	const generate = process.argv[2] === "plan";
+	if (code.includes(`var ${DICT_VAR}=`)) {
+		const manifest = await Bun.file(path.join(WORK, "manifest.json")).json().catch(() => null);
+		const before = manifest?.bundleBefore?.sha256;
+		if (!generate && typeof before === "string" && /^[a-f0-9]{64}$/.test(before) &&
+			manifest.bundleAfter?.sha256 === codeHash && typeof manifest.backup === "string" &&
+			path.dirname(manifest.backup) === BACKUP_DIR && await Bun.file(manifest.backup).exists()) {
+			const cached = await readPlan(planPath(before), signature) ?? await readPlan(localPlan, signature);
+			if (cached?.before === before && cached.after === codeHash) {
+				console.log("汉化产物与已验证版本一致，跳过重写。");
+				return;
+			}
+		}
+		code = await readBundle(await originalBackup());
+		codeHash = sha256(code);
+	}
+	const sharedPlan = planPath(codeHash);
+	const saved = generate ? undefined : await readPlan(sharedPlan, signature) ?? await readPlan(localPlan, signature);
+	let plan: PatchPlan | undefined;
+	let out = "";
+	if (saved?.before === codeHash) {
+		try {
+			out = renderPatch(code, dict, saved.plan, true);
+			if (sha256(out) === saved.after) plan = saved.plan;
+		} catch { /* Invalid spans fall back to full analysis. */ }
+	}
+	let outputHash: string;
+	if (plan && saved) {
+		outputHash = saved.after;
+		console.log("已复用补丁位置，产物 SHA-256 校验通过。");
+	} else {
+		console.log("正在分析原始产物并校验补丁……");
+		plan = await buildPlan(code, dict);
+		out = phase("render", () => renderPatch(code, dict, plan!));
+		const verification = verify(out, plan.metadata, dict);
+		outputHash = sha256(out);
+		const verified: VerifiedPlan = { signature, before: codeHash, after: outputHash, plan };
+		const bytes = Bun.gzipSync(Buffer.from(JSON.stringify(verified)));
+		await verification;
+		if (generate) return savePlan(sharedPlan, bytes);
+		for (const file of [sharedPlan, localPlan]) {
+			await savePlan(file, bytes).catch(error => console.warn("无法缓存补丁位置", error));
+		}
+	}
 	await fs.mkdir(BACKUP_DIR, { recursive: true });
 	let backupPath: string | null = null;
 	for (const entry of await listBackupEntries()) {
@@ -3362,51 +3553,43 @@ const { occurrences, templateSites } = scanBundle(code, dict);
 	// inode, and the launcher symlink (`~/.bun/bin/omp` → dist/cli.js) only
 	// works while the file stays executable.
 	const installedMode = (await fs.stat(CLI_PATH)).mode & 0o777;
-	const tmpPath = CLI_PATH + ".tmp-patch";
+	const tmpPath = `${CLI_PATH}.${process.pid}.tmp-patch`;
 	await Bun.write(tmpPath, out);
 	await makeExecutable(tmpPath, installedMode || 0o755);
 	await fs.rename(tmpPath, CLI_PATH);
 
 	const manifest = {
 		appliedAt: new Date().toISOString(),
-		bundleBefore: { size: code.length, sha256: sha256(code) },
-		bundleAfter: { size: out.length, sha256: sha256(out) },
-		keys: verdicts.filter(v => v.translate.length > 0).map(v => ({ key: v.key, zh: v.zh, occ: v.translate.length, reason: v.reason })),
-		blocks: blocks.map(b => ({ start: b.start, end: b.end, hits: b.hits, lines: b.lines })),
-		anchors: anchorOps.map(a => ({ name: a.name, start: a.start, len: a.end - a.start, adapted: a.adapted ?? null, replace: a.replace })),
-		obsoleteAnchors,
-		rescuedAnchors,
-		rescuedKeys: [...rescuedKeys],
-		valueLabels: Object.keys(VALUE_LABELS).length,
-		ops: ops.length,
+		bundleBefore: { size: code.length, sha256: codeHash },
+		bundleAfter: { size: out.length, sha256: outputHash },
+		...plan.metadata,
 		backup: backupPath,
 	};
 	await Bun.write(path.join(WORK, "manifest.json"), JSON.stringify(manifest, null, 2));
 
-	console.log(`patched ${ops.length} literal sites + ${anchorOps.length} anchor sites (${manifest.keys.length} keys)`);
+	console.log(`patched ${manifest.ops} literal sites + ${manifest.anchors.length} anchor sites (${manifest.keys.length} keys)`);
 	console.log(`size ${(code.length / 1e6).toFixed(2)}MB → ${(out.length / 1e6).toFixed(2)}MB`);
 	console.log(`backup → ${backupPath}`);
 
-	// Sidecar installs run through the `omp-zh` launcher, which prefers a
-	// precompiled binary when one is present and fresh. Rebuild it here so a
-	// fresh order of `apply` always leaves the fast path in place; a failure is
-	// reported and the launcher silently keeps using the JS bundle.
-	if (TARGET.kind === "sidecar" && TARGET.version) {
-		// A previously compiled binary predates this patch, so it must go
-		// before anything checks freshness, or it would keep serving the old
-		// UI and shadow the bundle we just wrote.
-		const stale = nativeBinaryPath(TARGET.version);
-		if (existsSync(stale)) await fs.rm(stale, { force: true });
-		await compileNative(CLI_PATH, TARGET.version);
-		// Old sidecars are several hundred MB each and can never be selected
-		// once a newer one exists; reclaim them at the end of a successful
-		// apply so the directory does not grow with every upstream release.
-		await pruneSidecars(TARGET.version);
-	}
+	if (TARGET.kind === "sidecar" && TARGET.version) await pruneSidecars(TARGET.version);
 };
 
-const verify = async (): Promise<void> => {
-	const code = await readBundle(CLI_PATH);
+// Oxc's lazy visitor requires Node 22+. Bun uses the same checks on ESTree.
+const auditBundle = async (code: string): Promise<ReturnType<typeof auditSource>> => {
+	const helpers = [FN, FN_BLOCK, FN_FRAG, FN_VLM, FN_VR, FLAG_VAR, DICT_VAR, VAL_VAR];
+	const node = Bun.which("node");
+	if (node) {
+		const child = Bun.spawn([node, "--preserve-symlinks", path.join(WORK, "tools/audit.mjs"), "--audit", ...helpers], {
+			stdin: new Blob([code]), stdout: "pipe", stderr: "ignore",
+		});
+		const output = await new Response(child.stdout).text();
+		if (await child.exited === 0 && output) return JSON.parse(output);
+	}
+	return auditSource(code, helpers, false);
+};
+
+const verify = async (bundle?: string, metadata?: PatchPlan["metadata"], baseDict?: Record<string, string>): Promise<void> => {
+	const code = bundle ?? await readBundle(CLI_PATH);
 	// Judge arguments against the dictionary the bundle actually ships: `apply`
 	// bakes derived template pieces into it, and those keys exist nowhere on
 	// disk.
@@ -3434,101 +3617,11 @@ const verify = async (): Promise<void> => {
 			return {};
 		}
 	};
-	const dict = { ...(await loadDict()), ...shippedDict() };
+	const dict = { ...(baseDict ?? await loadDict()), ...shippedDict() };
 	const parseStart = performance.now();
-	const ast = parse(code, { sourceType: "module", errorRecovery: true }) as unknown as AstNode;
-	const parseErrors = (ast as unknown as { errors?: unknown[] }).errors?.length ?? 0;
-	console.log(`parse: ${parseErrors === 0 ? "OK" : `ERRORS=${parseErrors}`} (${(performance.now() - parseStart).toFixed(0)}ms)`);
-
-	// The injected prologue legitimately contains CJK inside its own dict literal;
-	// everything else must appear only as an argument to the lookup helper.
 	const prologueEnd = code.indexOf("\n// @bun");
-
-	let callArgs = 0;
-	let blockArgs = 0;
-	let strayCjk = 0;
-	let badCallArg = 0;
 	const problems: string[] = [];
-
-	const visit = (node: AstNode, parents: AstNode[]): void => {
-		if (node.type === "CallExpression") {
-			const callee = node.callee as AstNode | undefined;
-			const args = (node.arguments ?? []) as AstNode[];
-			const inPrologue = typeof node.start === "number" && node.start < prologueEnd;
-			if (nameOf(callee) === FN && !inPrologue) {
-				callArgs++;
-				const arg = args[0];
-				if (!arg || arg.type !== "StringLiteral" || typeof arg.value !== "string") {
-					badCallArg++;
-					problems.push(`non-literal arg to ${FN} @${node.start}`);
-				} else if (FORBIDDEN_KEYS.has(String(arg.value))) {
-					// Upstream writes `k === "__proto__"` to skip prototype-polluting
-					// keys; wrapping it would compare against Object.prototype and
-					// silently disable the guard.
-					badCallArg++;
-					problems.push(`FORBIDDEN key wrapped @${node.start}: ${String(arg.value)}`);
-				} else if (dictGet(dict, String(arg.value)) === undefined) {
-					// The bundle spells typography as escapes (`\u2026` for `…`),
-					// while the dictionary stores the decoded character. A literal
-					// containing an escape whose decoded form IS a dictionary key is
-					// therefore fine — the runtime helper looks up the source text,
-					// which still holds the escape, so this only affects the audit.
-					const raw = String(arg.value);
-					const decoded = raw.replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
-					if (dictGet(dict, decoded) === undefined) {
-						badCallArg++;
-						problems.push(`arg not in dict @${node.start}: ${raw.slice(0, 50)}`);
-					}
-				}
-			} else if (nameOf(callee) === FN_BLOCK && !inPrologue) {
-				blockArgs++;
-			}
-		}
-		if (node.type === "StringLiteral" && typeof node.value === "string") {
-			// Judge by SOURCE text, not the decoded value: upstream ships CJK as
-			// `\uXXXX` escapes (provider names, script ranges) and those must not be
-			// mistaken for literals this patch introduced.
-			const sourceText = typeof node.start === "number" && typeof node.end === "number"
-				? code.slice(node.start, node.end)
-				: "";
-			const inPrologue = typeof node.start === "number" && node.start < prologueEnd;
-			if (!inPrologue && /[\u4e00-\u9fff]/.test(sourceText)) {
-				const parent = parents[parents.length - 1];
-				const viaHelper = parent?.type === "CallExpression" &&
-					(nameOf(parent.callee as AstNode | undefined) === FN || nameOf(parent.callee as AstNode | undefined) === FN_BLOCK);
-				if (!viaHelper) {
-					strayCjk++;
-					if (problems.length < 30) {
-						problems.push(`CJK outside helper @${node.start} (parent=${parent?.type}): ${sourceText.slice(0, 60)}`);
-					}
-				}
-			}
-		}
-		for (const child of childrenOf(node)) visit(child, [...parents, node]);
-	};
-
-	visit(ast, []);
-
-	// Identifier-glue detection: minified code writes `return"..."`, so a naive
-	// insertion produced `return__omp_i18n_t(...)` — one long identifier that
-	// parses cleanly and only explodes at runtime. No rewrite may extend the
-	// helper name; scan every identifier for a prefixed/suffixed variant.
-	let glued = 0;
-	const known: Record<string, true> = {
-		[FN]: true, [FN_BLOCK]: true, [FN_FRAG]: true, [FN_VLM]: true, [FN_VR]: true,
-		[FLAG_VAR]: true, [DICT_VAR]: true, [VAL_VAR]: true,
-	};
-	const checkGlue = (node: AstNode): void => {
-		if (node.type === "Identifier" && typeof node.name === "string" && !known[node.name]) {
-			if (node.name.includes(FN) || node.name.includes(FN_FRAG) || node.name.includes(FN_VLM) || node.name.includes(FN_VR) || node.name.includes(FLAG_VAR) || node.name.includes(DICT_VAR) || node.name.includes(VAL_VAR)) {
-				glued++;
-				if (problems.length < 30) problems.push(`glued identifier @${node.start}: ${node.name}`);
-			}
-		}
-		for (const child of childrenOf(node)) checkGlue(child);
-	};
-	checkGlue(ast);
-
+	const pendingAudit = auditBundle(code);
 	// Anchor and value-table invariants: every anchor patch must have landed
 	// verbatim, and the value helpers must exist when a call site references
 	// them.
@@ -3544,7 +3637,7 @@ const verify = async (): Promise<void> => {
 	let obsoleteAnchors: string[] = [];
 	let rescuedAnchors: string[] = [];
 	try {
-		const manifest = await Bun.file(path.join(WORK, "manifest.json")).json() as {
+		const manifest = metadata ?? await Bun.file(path.join(WORK, "manifest.json")).json() as {
 			anchors?: { name?: string; replace?: string }[];
 			obsoleteAnchors?: string[];
 			rescuedAnchors?: string[];
@@ -3587,6 +3680,32 @@ const verify = async (): Promise<void> => {
 	const valDef = code.includes(`function ${FN_VR}(`) && code.includes(`function ${FN_VLM}(`);
 	const valVar = code.includes(`var ${VAL_VAR}=`);
 
+	const audit = await pendingAudit;
+	const { parseErrors, calls, gluedNames, stray } = audit;
+	console.log(`parse: ${parseErrors === 0 ? "OK" : `ERRORS=${parseErrors}`} (${(performance.now() - parseStart).toFixed(0)}ms)`);
+	if (parseErrors) problems.push(`parse errors: ${parseErrors}`);
+	let callArgs = 0;
+	let blockArgs = 0;
+	let badCallArg = 0;
+	for (const [start, name, value] of calls) {
+		if (name === FN_BLOCK) {
+			blockArgs++;
+			continue;
+		}
+		callArgs++;
+		if (value === null) problems.push(`non-literal arg to ${FN} @${start}`);
+		else if (FORBIDDEN_KEYS.has(value)) problems.push(`FORBIDDEN key wrapped @${start}: ${value}`);
+		else if (dictGet(dict, value) === undefined) {
+			const decoded = value.replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+			if (dictGet(dict, decoded) !== undefined) continue;
+			problems.push(`arg not in dict @${start}: ${value.slice(0, 50)}`);
+		} else continue;
+		badCallArg++;
+	}
+	const glued = gluedNames.length;
+	const strayCjk = stray.length;
+	for (const name of gluedNames) problems.push(`glued identifier: ${name}`);
+	for (const start of stray) problems.push(`CJK outside helper @${start}: ${code.slice(start, start + 60)}`);
 	console.log(`helper calls: ${callArgs} | block calls: ${blockArgs} | stray CJK literals: ${strayCjk} | bad args: ${badCallArg} | glued identifiers: ${glued}`);
 	console.log(`anchors: ${anchorsOk}/${ANCHOR_PATCHES.length} applied | value sites: cell=${valSites}, labels=${vlmSites} | def: ${valDef}, table: ${valVar}`);
 	console.log(`flag var present: ${code.includes(`var ${FLAG_VAR}=`)} | dict var present: ${code.includes(`var ${DICT_VAR}=`)}`);
@@ -3594,18 +3713,13 @@ const verify = async (): Promise<void> => {
 	if (problems.length) {
 		console.log(`\nPROBLEMS (${problems.length}):`);
 		for (const p of problems.slice(0, 30)) console.log("  " + p);
-		process.exitCode = 1;
+		throw new Error("bundle verification failed");
 	} else {
 		console.log("all invariants hold");
 	}
 };
 
-const restore = async (): Promise<void> => {
-	await migrateBackups();
-	if (TARGET.kind === "sidecar" && TARGET.launcher) {
-		console.log(`这是二进制安装的侧载运行时（${TARGET.version}）——原 omp 二进制从未被修改。`);
-		console.log(`还原即可回到英文：OMP_ZH=0 ${TARGET.launcher}   （或删除 ${SIDECAR_ROOT}）`);
-	}
+const originalBackup = async (): Promise<string> => {
 	const backups = await listBackupEntries();
 	if (backups.length === 0) throw new Error(`no backups found in ${backupDirs().join(" or ")}`);
 	// Guard against version regressions: a stale backup (an older release
@@ -3623,7 +3737,16 @@ const restore = async (): Promise<void> => {
 			if (head.includes(`"${pkgVersion}"`)) { chosen = entry; break; }
 		}
 	}
-	const newest = path.join(chosen.dir, chosen.name);
+	return path.join(chosen.dir, chosen.name);
+};
+
+const restore = async (): Promise<void> => {
+	await migrateBackups();
+	if (TARGET.kind === "sidecar" && TARGET.launcher) {
+		console.log(`这是二进制安装的侧载运行时（${TARGET.version}）——原 omp 二进制从未被修改。`);
+		console.log(`还原即可回到英文：OMP_ZH=0 ${TARGET.launcher}   （或删除 ${SIDECAR_ROOT}）`);
+	}
+	const newest = await originalBackup();
 	const data = await Bun.file(newest).text();
 	const mode = (await fs.stat(CLI_PATH).mode & 0o777) || 0o755;
 	await Bun.write(CLI_PATH, data);
@@ -3781,11 +3904,10 @@ const check = async (codePath?: string, jsonPath?: string): Promise<void> => {
 	}
 	console.log(`checking ${target} (${(code.length / 1e6).toFixed(2)}MB)`);
 
-	const { occurrences, templateSites } = scanBundle(code, dict);
+	const { occurrences, templateSites, blocks, semantic } = scanBundle(code, dict);
 	const verdicts = decideAll(occurrences, dict);
-	const blocks = findBlocks(code, dict);
 	const ops = collectOps(verdicts, blocks);
-	const { anchorOps, obsoleteAnchors, rescuedAnchors } = planAnchors(code, occurrences, verdicts);
+	const { anchorOps, obsoleteAnchors, rescuedAnchors } = planAnchors(code, occurrences, verdicts, semantic);
 	const { ops: tmplOps, missing: tmplMissing } = locateTemplates(code);
 
 	const trans = verdicts.filter(v => v.translate.length > 0);
@@ -4087,25 +4209,34 @@ if (command === "doctor") {
 	console.log(`backups: ${after.length} in ${PRIMARY_BACKUP_DIR}${copied > 0 ? ` (+${copied} migrated)` : ""}`);
 } else
 if (command === "report") await report();
-else if (command === "apply") await apply();
-else if (command === "setup") {
-	// One-stop orchestration for the install scripts (bash and PowerShell both
-	// delegate here): restore-then-apply for a clean baseline, verify, the
-	// value-label assertions, and the per-install-shape user hints. Keeping
-	// this in TypeScript means every platform shares one implementation —
-	// omp-zh.sh and omp-zh.ps1 only handle what they must (process spawn,
-	// PATH hints), not patching policy.
-	await migrateBackups();
-	if (await Bun.file(CLI_PATH).exists()) {
-		const head = await Bun.file(CLI_PATH).slice(0, 4_000_000).text();
-		if (head.includes(`var ${DICT_VAR}=`)) {
-			console.log("检测到已有汉化，先还原到原始版本……");
-			await restore();
-		}
+else if (command === "plan") await apply();
+else if (command === "native-worker") {
+	const version = process.argv[3];
+	if (CLI_PATH !== sidecarCliPath(version)) throw new Error("sidecar path mismatch");
+	const source = await readBundle(CLI_PATH);
+	if (!source.includes(`var ${DICT_VAR}=`)) process.exit(0);
+	const lock = `${nativeBinaryPath(version)}.${sha256(source)}.lock`;
+	const previous = await fs.stat(lock).catch(() => null);
+	if (previous && Date.now() - previous.mtimeMs > 300_000) await fs.rm(lock, { force: true });
+	try {
+		await fs.writeFile(lock, String(process.pid), { flag: "wx" });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") process.exit(0);
+		throw error;
 	}
+	try {
+		await compileNative(CLI_PATH, version, sha256(source));
+	} finally {
+		await fs.rm(lock, { force: true });
+	}
+}
+else if (command === "apply") {
+	await apply();
+	await prepareNative().catch(error => console.warn("后台编译启动失败", error));
+}
+else if (command === "setup") {
 	await apply();
 	await makeExecutable(CLI_PATH);
-	await verify();
 	const labels = Bun.spawnSync([BUN_PATH, path.join(import.meta.dir, "tools", "test-value-labels.ts")], {
 		cwd: import.meta.dir, stdout: "inherit", stderr: "inherit",
 	});
@@ -4116,6 +4247,11 @@ else if (command === "setup") {
 	});
 	if (fallback.exitCode !== 0) throw new Error(`OMP_ZH=0 fallback assertions failed (exit ${fallback.exitCode})`);
 	console.log("");
+	const anchors = Bun.spawnSync([BUN_PATH, path.join(WORK, "tools", "test-anchors.ts")], {
+		cwd: WORK, stdout: "inherit", stderr: "inherit",
+	});
+	if (anchors.exitCode !== 0) throw new Error("anchor assertions failed");
+	await prepareNative().catch(error => console.warn("后台编译启动失败", error));
 	const launchCmd = TARGET.kind === "sidecar" ? (IS_WINDOWS ? "omp-zh.cmd" : "omp-zh") : "omp";
 	console.log("");
 	console.log("汉化完成。");
