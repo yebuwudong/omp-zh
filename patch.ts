@@ -47,6 +47,7 @@ import type { TextMatches } from "./tools/anchor-worker";
 import { auditSource } from "./tools/audit.mjs";
 import { parseSync, visitorKeys } from "oxc-parser";
 import { parse } from "@babel/parser";
+import { enableWatch, disableWatch } from "./tools/watch";
 import { spawn } from "node:child_process";
 import * as crypto from "node:crypto";
 import { existsSync, readdirSync, realpathSync } from "node:fs";
@@ -619,7 +620,7 @@ const writeLauncher = async (cli: string): Promise<string> => {
 		`\telse\n` +
 		`\t\techo "omp-zh: 官方 omp 已是 \${WANT}，但没有可用的汉化运行时。" >&2\n` +
 		`\tfi\n` +
-		`\techo "        请重跑：\${HOME}/.omp-zh/omp-zh.sh apply" >&2\n` +
+		`\techo "        请等待自动汉化完成后重新启动。若持续未完成，请查看 \${HOME}/.omp-zh/watch/watch.log 或手动执行 \${HOME}/.omp-zh/omp-zh.sh apply" >&2\n` +
 		`fi\n` +
 		`# Fail fast when the bun at hand is older than the sidecar's floor: the\n` +
 		`# sidecar aborts with "Bun runtime must be >= X" and hides the real cause.\n` +
@@ -815,6 +816,10 @@ const resolveTarget = async (): Promise<OmpTarget> => {
  * unsupported install is exactly when resolution fails, and a stack trace tells
  * the user nothing. Fall back to a best-effort path and let `doctor` report.
  */
+const command = process.argv[2] ?? "report";
+if (command === "unwatch" || command === "restore") disableWatch();
+if (command === "unwatch") process.exit(0);
+
 const TARGET: OmpTarget = await resolveTarget().catch((e: unknown) => {
 	if (!READ_ONLY) throw e;
 	const envPkg = process.env.OMP_PKG;
@@ -3464,6 +3469,21 @@ const savePlan = async (file: string, bytes: Uint8Array) => {
 	await fs.rename(temp, file);
 };
 
+const schedulePrune = async () => {
+	if (TARGET.kind !== "sidecar" || !TARGET.version) return;
+	const log = await fs.open(path.join(SIDECAR_ROOT, "prune.log"), "a");
+	try {
+		const child = spawn(process.execPath, [import.meta.path, "prune-worker", TARGET.version], {
+			detached: true, windowsHide: true, stdio: ["ignore", log.fd, log.fd],
+			env: { ...process.env, OMP_PKG: CLI_PATH },
+		});
+		child.on("error", error => console.warn("后台清理启动失败", error));
+		child.unref();
+	} finally {
+		await log.close();
+	}
+};
+
 const prepareNative = async () => {
 	if (TARGET.kind !== "sidecar" || !TARGET.version || IS_WINDOWS) return;
 	const binary = nativeBinaryPath(TARGET.version);
@@ -3489,6 +3509,7 @@ const apply = async (): Promise<void> => {
 	const dict = await loadDict();
 	const signature = await planSignature(dict);
 	const localPlan = path.join(BACKUP_DIR, "plan.json.gz");
+	const original = await fs.stat(CLI_PATH);
 	let code = await readBundle(CLI_PATH);
 	let codeHash = sha256(code);
 	const generate = process.argv[2] === "plan";
@@ -3556,6 +3577,11 @@ const apply = async (): Promise<void> => {
 	const tmpPath = `${CLI_PATH}.${process.pid}.tmp-patch`;
 	await Bun.write(tmpPath, out);
 	await makeExecutable(tmpPath, installedMode || 0o755);
+	const current = await fs.stat(CLI_PATH);
+	if (original.ino !== current.ino || original.size !== current.size || original.mtimeMs !== current.mtimeMs) {
+		await fs.rm(tmpPath, { force: true });
+		throw new Error("汉化期间 omp 已更新，请重试");
+	}
 	await fs.rename(tmpPath, CLI_PATH);
 
 	const manifest = {
@@ -3571,7 +3597,7 @@ const apply = async (): Promise<void> => {
 	console.log(`size ${(code.length / 1e6).toFixed(2)}MB → ${(out.length / 1e6).toFixed(2)}MB`);
 	console.log(`backup → ${backupPath}`);
 
-	if (TARGET.kind === "sidecar" && TARGET.version) await pruneSidecars(TARGET.version);
+	await schedulePrune().catch(error => console.warn("后台清理启动失败", error));
 };
 
 // Oxc's lazy visitor requires Node 22+. Bun uses the same checks on ESTree.
@@ -4187,7 +4213,6 @@ const auditAnchors = async (): Promise<void> => {
 	}
 };
 
-const command = process.argv[2] ?? "report";
 if (command === "doctor") {
 	await doctor();
 } else if (command === "path") {
@@ -4210,6 +4235,11 @@ if (command === "doctor") {
 } else
 if (command === "report") await report();
 else if (command === "plan") await apply();
+else if (command === "prune-worker") {
+	const version = process.argv[3];
+	if (!/^\d+\.\d+\.\d+$/.test(version) || CLI_PATH !== sidecarCliPath(version)) throw new Error("sidecar path mismatch");
+	await pruneSidecars(version);
+}
 else if (command === "native-worker") {
 	const version = process.argv[3];
 	if (CLI_PATH !== sidecarCliPath(version)) throw new Error("sidecar path mismatch");
@@ -4252,6 +4282,13 @@ else if (command === "setup") {
 	});
 	if (anchors.exitCode !== 0) throw new Error("anchor assertions failed");
 	await prepareNative().catch(error => console.warn("后台编译启动失败", error));
+	if (process.env.OMP_ZH_WATCH === "1" || (!process.env.OMP_PKG && !process.env.CI && process.env.OMP_ZH_WATCH !== "0")) {
+		try {
+			enableWatch(WORK, CLI_PATH, TARGET.kind === "sidecar");
+		} catch (error) {
+			console.warn("自动汉化监听安装失败", error);
+		}
+	}
 	const launchCmd = TARGET.kind === "sidecar" ? (IS_WINDOWS ? "omp-zh.cmd" : "omp-zh") : "omp";
 	console.log("");
 	console.log("汉化完成。");

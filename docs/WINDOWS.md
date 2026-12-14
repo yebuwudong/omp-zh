@@ -6,9 +6,7 @@ omp 官方为 Windows 提供预编译的 `.exe`，字节码产物无法就地改
 
 ## 安装
 
-### 方式一：官方预编译二进制（最常见）
-
-先装 bun，然后一行命令：
+**首次安装或从旧版补丁升级时，执行一次安装命令即可。** 官方 `.exe` 和 npm / bun 全局包共用以下步骤。以后照常升级 omp，监听器会自动静默汉化。
 
 ```powershell
 powershell -c "irm bun.sh/install.ps1 | iex"     # 装 bun（已装可跳过）
@@ -16,9 +14,10 @@ irm https://raw.githubusercontent.com/yebuwudong/omp-zh/main/install.ps1 | iex
 ```
 
 `install.ps1` 会拉取补丁仓库到 `$env:USERPROFILE\.omp-zh`（可用 `OMP_ZH_HOME` 覆盖），
-安装依赖，然后委托 `patch.ts setup` 完成「还原→应用→校验→值标签断言」。
+安装依赖，再由 `patch.ts setup` 应用补丁、校验并启用监听。监听器随当前用户登录启动。
+最近一次自动汉化的日志在 `$env:USERPROFILE\.omp-zh\watch\watch.log`。
 
-启动：
+### 官方预编译二进制
 
 ```powershell
 omp-zh          # 中文
@@ -28,24 +27,19 @@ omp             # 官方版，仍是英文
 侧载目录 `~\.omp-zh\runtime\<版本>\`；启动器 `~\.omp-zh\bin\omp-zh.cmd`，
 同时复制一份到 `%APPDATA%\npm`（npm 在 Windows 上放进用户 PATH 的目录）。
 
-### 方式二：npm / bun 全局包（就地汉化）
+### npm / bun 全局包
 
-如果 omp 是用 npm / bun 装的（不是 `.exe`），产物是纯 JS，可以直接改写：
-
-```powershell
-cd $env:USERPROFILE\.omp-zh
-\.\omp-zh.ps1 apply
-```
-
-之后直接敲 `omp` 就是中文，不需要启动器。
+安装脚本会就地汉化 JS 产物，直接运行 `omp` 即可。
 
 ### 日常命令
 
 ```powershell
+cd $env:USERPROFILE\.omp-zh
 .\omp-zh.ps1 status     # 状态（实际调用 patch.ts doctor）
-.\omp-zh.ps1 apply      # 应用 / 重新应用（omp 升级后重跑）
+.\omp-zh.ps1 apply      # 手动应用并开启监听
+.\omp-zh.ps1 unwatch    # 停止监听，保留汉化
 .\omp-zh.ps1 verify     # 校验产物
-.\omp-zh.ps1 restore    # 还原英文版
+.\omp-zh.ps1 restore    # 停止监听并还原英文版
 .\omp-zh.ps1 doctor     # 环境诊断，贴 issue 用
 ```
 
@@ -54,12 +48,12 @@ cd $env:USERPROFILE\.omp-zh
 
 ## 指定 omp 位置
 
-自动解析失败时（自定义安装路径、绿色版、Scoop 等），显式指定：
+自动解析失败时（自定义安装路径、绿色版、Scoop 等），任选一个路径设置 `OMP_PKG`。自定义位置默认跳过监听，需自动汉化时同时设置 `$env:OMP_ZH_WATCH = '1'`，再运行安装命令。
 
 ```powershell
 $env:OMP_PKG = 'C:\path\to\omp.exe'          # 预编译二进制
 $env:OMP_PKG = 'C:\path\to\packagedir'       # 包目录
-$env:OMP_ZH_SRC = 'C:\path\to\dist\cli.js'   # 直接指定产物（绕过一切探测）
+$env:OMP_PKG = 'C:\path\to\dist\cli.js'      # 直接指定产物
 ```
 
 `OMP_PKG` 指向 `.exe` 时识别为预编译二进制，自动走侧载；
@@ -87,7 +81,7 @@ Windows 跳过预编译是刻意的：`.cmd` 直接让 bun 跑 JS，比给 `.exe
 - x64 / PowerShell 7 / Bun ≥ 1.4.4 / omp 18.11.1 及之后版本：
   侧载汉化、中文启动、`OMP_ZH=0` 回退、`verify` 校验、字节一致还原，全部实测通过。
 - Linux 上的 `pwsh` 已验证 `status` / `verify` 两条路径的脚本兼容性。
-- **未验证**：Windows arm64、Windows 上的 npm 全局包形态、Windows Terminal 之外的终端。
+- **未验证**：自动监听与登录自启动、Windows arm64、Windows 上的 npm 全局包形态、Windows Terminal 之外的终端。
   遇到问题请附 `.\omp-zh.ps1 doctor` 的完整输出。
 
 ## 限制

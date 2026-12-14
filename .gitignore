@@ -30,3 +30,6 @@ report-verdicts.json
 
 # 升级日志（每次 omp-upgrade 生成）
 logs/
+
+# 用户级更新监听配置和日志
+/watch/

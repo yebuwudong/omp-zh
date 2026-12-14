@@ -1,7 +1,8 @@
 # omp 汉化 —— Windows 一键操作入口
 #
-#   .\omp-zh.ps1 apply     应用/重新应用汉化（omp 升级后重跑即可）
-#   .\omp-zh.ps1 restore   还原为官方英文版
+#   .\omp-zh.ps1 apply     首次执行一次，汉化并启用更新监听
+#   ./omp-zh.ps1 unwatch  停止监听，保留汉化
+#   .\omp-zh.ps1 restore   停止监听并还原为官方英文版
 #   .\omp-zh.ps1 verify    校验当前产物完整性
 #   .\omp-zh.ps1 status    查看当前状态
 #   .\omp-zh.ps1 doctor    环境诊断（贴 issue 用）

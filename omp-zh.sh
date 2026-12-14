@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # omp 汉化 —— 一键操作入口
 #
-#   ./omp-zh.sh apply    应用/重新应用汉化（omp 升级后重跑此命令即可）
-#   ./omp-zh.sh restore  还原为官方英文版
+#   ./omp-zh.sh apply    首次执行一次，汉化并启用更新监听
+#   ./omp-zh.sh unwatch  停止监听，保留汉化
+#   ./omp-zh.sh restore  停止监听并还原为官方英文版
 #   ./omp-zh.sh verify   校验当前产物完整性
 #   ./omp-zh.sh test     校验 + 运行时值标签/回退断言
 #   ./omp-zh.sh report   生成翻译清单（不修改文件）
@@ -23,6 +24,10 @@ if [[ ! -d "$HERE/node_modules/@babel/parser" ||  ! -d "$HERE/node_modules/oxc-p
 		echo "依赖安装失败，请手动执行：cd $HERE && bun install" >&2
 		exit 1
 	}
+fi
+
+if [[ "${1:-}" == unwatch ]]; then
+	exec bun "$HERE/patch.ts" unwatch
 fi
 
 if [[ "${1:-status}" == apply ]]; then
@@ -66,7 +71,7 @@ test)
 restore)
 	run_patch restore
 	chmod +x "$CLI"
-	echo "已还原为官方英文版。"
+	echo "已停止监听并还原为官方英文版。"
 	;;
 verify)
 	run_patch verify
@@ -131,7 +136,7 @@ status)
 	fi
 	;;
 *)
-	echo "用法: $0 {apply|restore|verify|test|report|status}" >&2
+	echo "用法: $0 {apply|unwatch|restore|verify|test|report|status}" >&2
 	exit 1
 	;;
 esac

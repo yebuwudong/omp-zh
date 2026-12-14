@@ -21,7 +21,7 @@
 ```
 ~/.omp-zh/
 ├── install.sh / install.ps1     # 一键安装（clone/拉取 + 调用 omp-zh.sh|ps1）
-├── omp-zh.sh / omp-zh.ps1       # 编排入口：apply / restore / verify / test / status …
+├── omp-zh.sh / omp-zh.ps1       # 编排入口：apply / unwatch / restore / verify / test / status …
 ├── patch.ts                     # 补丁器本体（解析、判定、改写、锚点、门禁）
 ├── dict.json                    # 主词典（社区译文基线，排序、2 空格缩进）
 ├── dict-extra.json              # 增量词典（版本适配新增条目，2 空格缩进、未排序）
@@ -42,7 +42,7 @@
 | `verify` | 重新解析产物，断言语法完整与各项不变量 |
 | `check` | 只检查不改写；`--code <file>` 检查指定文件（会自动找旁边的原始备份），`--json <file>` 输出机器可读结果 |
 | `report` | 逐键统计命中与落空 |
-| `restore` | 从备份还原（含删除预编译二进制） |
+| `restore` | 停止监听并从备份还原（含删除预编译二进制） |
 | `list` | 列出备份 |
 | `doctor` | 环境、目标路径、产物形态、备份清单诊断（不做任何写入） |
 | `path` | 打印解析出的 `cli.js` 路径（供其他脚本调用，进度走 stderr） |
@@ -50,11 +50,12 @@
 | `anchors` | 全量锚点体检（按 find 在产物中的命中次数与唯一性） |
 | `migrate` | 把旧版本备份目录迁移到共享备份目录 |
 | `native` | 单独重建预编译二进制 |
-| `setup` | 安装脚本的编排入口（apply + 值标签、回退及锚点断言） |
+| `setup` | 安装脚本和平台脚本 `apply` 的入口，执行汉化、值标签、回退及锚点断言，默认启用监听 |
+| `unwatch` | 移除用户级监听，保留当前汉化 |
 
 ## 工作原理
 
-1. **解析目标**：`OMP_ZH_SRC`（直接给 `cli.js`）→ `OMP_PKG`（包目录或 `.exe`）→
+1. **解析目标**：`OMP_PKG`（`cli.js`、包目录或 `.exe`）→
    向启动器询问 → `patch.ts path` 探测。产物形态分 `inplace`（npm/bun 全局包）与
    `sidecar`（官方预编译二进制，侧载同版本 JS 运行时）。
 2. **备份**：首次改写前把原始 `cli.js` 存入共享备份目录（带时间戳，可多版本共存）。
@@ -172,7 +173,7 @@ bun tools/extract-gaps.ts --json report-gaps.json   # 缺口清单（report-gaps
 bun tools/auto-translate.ts [--accept]              # 单批翻译，结果写 dict-candidates.json
 ```
 
-`OMP_ZH_SRC` 与 `OMP_PKG` 可指定目标，用于翻译**尚未安装**的版本。
+`OMP_PKG` 可指定目标，用于翻译**尚未安装**的版本。
 
 ## 门禁与测试
 
@@ -195,6 +196,10 @@ bun tools/auto-translate.ts [--accept]              # 单批翻译，结果写 d
 于是打包器输出的无插值模板字面量既进不了缺口表也过不了门禁，报告 0 而界面全是英文。
 改扫描器时，先确认它认识产物里字符串的**全部三种形态**：普通字面量、
 无插值模板、已包裹的 `__omp_i18n_t` / `__omp_i18n_f`。
+
+## 自动汉化
+
+`tools/watch.ts` 在 Linux 上注册 `omp-zh-watch.path` 和同名用户服务。登录或 `PathChanged` 触发时执行 `watch.ts --once`，`ExitType=cgroup` 让后台清理和编译进程完成后再结束服务。macOS、Windows 和缺少 systemd 的 Linux 桌面使用 `fs.watch`。自动任务设置 `OMP_ZH_WATCH=0` 调用 `patch.ts setup`，避免重复安装监听器。直接运行 `bun patch.ts apply` 只执行补丁流程。
 
 ## 预编译字节码二进制
 

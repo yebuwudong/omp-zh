@@ -10,8 +10,9 @@
   <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/更新日志-CHANGELOG-informational" alt="CHANGELOG"></a>
 </p>
 
-把已安装的官方 omp 界面汉化为简体中文：**不改变版本、不替换安装、不动运行时结构**。
-补丁器按 AST 角色定位、随上游持续适配，不绑定具体版本号——上游发新版后重跑一条命令即可。
+把已安装的官方 omp 界面汉化为简体中文。
+
+> **安装命令只需执行一次。** 新用户按下方步骤安装，已用旧版补丁的用户也请执行一次最新安装命令，启用自动监听。以后照常升级 omp，补丁会在后台自动应用。已打开的界面重新启动后即可加载新译文。
 
 - 词典 9,800+ 条，改写约 6,200 处字面量、3,100+ 处模板片段
 - 支持 npm / bun 全局包（就地汉化）与官方预编译二进制（侧载运行时）
@@ -22,26 +23,28 @@
 
 ## 安装
 
+先安装 omp 和 [Bun](https://bun.sh) ≥ **1.4.4**，再按平台选择一条命令。
+
 Linux / macOS（一条命令，始终用最新补丁）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/yebuwudong/omp-zh/main/install.sh | bash
 ```
 
-Windows（PowerShell 7+）：
+Windows（PowerShell 5.1 及以上，推荐 7）：
 
 ```powershell
 irm https://raw.githubusercontent.com/yebuwudong/omp-zh/main/install.ps1 | iex
 ```
 
-手动安装（等价）：
+也可在 Linux / macOS 上手动克隆并安装：
 
 ```bash
 git clone https://github.com/yebuwudong/omp-zh.git ~/.omp-zh
 cd ~/.omp-zh && ./omp-zh.sh apply
 ```
 
-依赖：[Bun](https://bun.sh) ≥ **1.4.4**、`git`（无 git 时自动回退 tarball 下载）。
+一键安装脚本优先使用 `git`，缺少时自动下载压缩包。
 安装目录默认 `~/.omp-zh`，可用 `OMP_ZH_HOME` 覆盖。
 
 ### 装完怎么启动
@@ -55,17 +58,18 @@ cd ~/.omp-zh && ./omp-zh.sh apply
 二进制安装时**官方 `omp` 仍是英文，这是设计如此**，不是补丁失败。
 `omp-zh` 会自动软链到 `~/.local/bin`（已存在则不覆盖），新开终端即可直接敲。
 
-不确定该用哪个？`./omp-zh.sh status` 最后一行会写明启动方式。
+不确定该用哪个？在补丁目录执行 `./omp-zh.sh status` 查看「启动方式」。
 
 ## 使用
 
 ```bash
 cd ~/.omp-zh
 ./omp-zh.sh status     # 当前状态、启动方式、PATH 检查
-./omp-zh.sh apply      # 应用 / 重新应用（omp 升级后重跑）
+./omp-zh.sh apply      # 应用汉化并开启自动监听
+./omp-zh.sh unwatch    # 停止自动监听，保留汉化
 ./omp-zh.sh verify     # 产物完整性与不变量断言
 ./omp-zh.sh test       # verify + 门禁 + 运行时断言
-./omp-zh.sh restore    # 还原官方英文版
+./omp-zh.sh restore    # 停止监听并还原官方英文版
 ./omp-zh.sh report     # 逐键统计：哪些词条命中、哪些落空
 ```
 
@@ -76,23 +80,24 @@ OMP_ZH=0 omp-zh     # 二进制安装
 OMP_ZH=0 omp        # npm / bun -g 就地安装
 ```
 
-### 更新
+### omp 升级后自动汉化
 
-补丁跟随上游持续更新，两种方式等价：
+照常执行 `omp upgrade` 或用原包管理器升级。监听器收到文件变更通知后会等约 1.2 秒，再用本地词典和规则静默汉化。二进制安装首次获取新版本的侧载运行时需要联网。旧运行时在后台清理。
 
-```bash
-# 方式一：重跑安装命令（自动 pull + 应用）
-curl -fsSL https://raw.githubusercontent.com/yebuwudong/omp-zh/main/install.sh | bash
+| 平台 | 自动监听方式 |
+|---|---|
+| Linux | systemd 用户级 `omp-zh-watch.path` 按需启动任务，空闲时无常驻 Bun 监听进程。systemd 不可用时通过桌面自启动运行监听器 |
+| macOS | LaunchAgent 在登录时启动监听器 |
+| Windows | 用户启动文件夹在登录时隐藏启动监听器，详见 [Windows 指南](docs/WINDOWS.md) |
 
-# 方式二：更新已 clone 的目录
-cd ~/.omp-zh && git pull && ./omp-zh.sh apply
-```
+执行 `unwatch` 可停止监听并保留当前汉化，执行 `apply` 可重新开启。`OMP_ZH_WATCH=0` 跳过本次监听安装。CI 或指定 `OMP_PKG` 时默认跳过，可用 `OMP_ZH_WATCH=1` 显式开启。
 
-`git pull` 只对已 clone 过的目录有效；首次安装请用上面的安装命令。
+最近一次自动汉化的日志在 `~/.omp-zh/watch/watch.log`，后台清理日志在 `~/.omp-zh/runtime/prune.log`。升级后仍显示英文时，请查看[故障排查](docs/TROUBLESHOOTING.md)。
 
-### omp 升级后
+### 更新汉化词典和补丁规则
 
-`omp upgrade` / `bun install -g` 会覆盖 `dist/cli.js`，汉化随之丢失，重跑 `./omp-zh.sh apply` 即可。
+需要获取项目发布的新译文或兼容性修复时，再执行一次上方对应平台的安装命令。手动克隆的用户也可以在仓库里执行 `git pull --ff-only`，然后运行 `./omp-zh.sh apply`。
+
 补丁器自带两层自动适配，绝大多数上游发版无需人工介入：
 
 1. **标识符重命名**——官方每次重打包都会重命名压缩后的内部变量（`$3e`→`Sje`），

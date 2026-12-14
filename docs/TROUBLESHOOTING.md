@@ -16,10 +16,16 @@ Windows 用 `.\omp-zh.ps1 status` / `.\omp-zh.ps1 doctor`，其余见 [WINDOWS.m
 
 ---
 
+## omp 升级后没有自动汉化
+
+旧版补丁用户请先执行一次[最新安装命令](../README.md#安装)，启用监听。已经启用的用户可查看 `~/.omp-zh/watch/watch.log`，等汉化完成后重新打开界面。若执行过 `unwatch` 或 `restore`，可在补丁目录运行 `./omp-zh.sh apply` 重新开启，Windows 使用 `.\omp-zh.ps1 apply`。
+
+Linux 使用 systemd 时，可执行 `systemctl --user status omp-zh-watch.path omp-zh-watch.service`。空闲时 `.path` 显示 `active (waiting)`，任务完成后 `.service` 显示 `inactive (dead)`。首次自动任务运行前可能还没有日志。
+
 ## 界面还是英文
 
 **确认你在用哪个命令启动。** 预编译二进制安装（`curl https://omp.sh/install | sh`）
-下，官方 `omp` 永远是英文，必须用 `omp-zh`。`./omp-zh.sh status` 最后一行会写明启动方式。
+下，官方 `omp` 永远是英文，必须用 `omp-zh`。`./omp-zh.sh status` 会写明启动方式。
 
 如果 `omp-zh` 本身就是英文：
 
@@ -30,7 +36,7 @@ bun patch.ts probe "某段英文"  # 看这个字符串每处出现的角色与�
 
 - `banned:*` / `skipped` → 该文本在逻辑/身份位，按设计不翻译（通常是枚举值、协议名、模型名）。
 - 角色是 `propDisplay` 但没命中词典 → 词典缺条目，跑 `bun tools/translate.ts` 补。
-- 上游刚发版 → 先 `./omp-zh.sh apply`，再看有没有锚点失配输出。
+- 上游刚发版 → 查看自动汉化日志中的锚点失配信息，如有兼容性修复，执行最新安装命令获取。
 
 **只有部分英文**（半句话是中文）说明这是带插值的模板：`__omp_i18n_f` 逐片段查表，
 缺的片段就渲染英文。错误路径的插值片段（如 `" is not supported by "`）是刻意保留的，
@@ -49,14 +55,14 @@ bun patch.ts probe "某段英文"  # 看这个字符串每处出现的角色与�
 于是下次启动会看到 `Upgrading the omp daemon` 并重启共享 daemon，
 正在运行的 TUI 会话可能短暂无响应（停在 `Working...`）。
 
-**打补丁前先退出所有运行中的 `omp-zh`**，打完再开。
+等待 daemon 重启完成，再重新打开 `omp-zh`。
 
 ## 启动比官方慢
 
 | 情况 | 启动耗时 | 处理 |
 |---|---|---|
 | 预编译二进制可用 | 约 0.2 秒 | 正常 |
-| 走了 bun 跑 JS（回退） | 约 1.1 秒 | 看 `apply` 里预编译为什么失败 |
+| 走了 bun 跑 JS（回退） | 约 1.1 秒 | 检查 `~/.omp-zh/runtime/<版本>/omp-zh-native.log` |
 | 每次都要 5 秒以上 | 异常 | `bun patch.ts doctor` 看目标解析 |
 
 预编译失败常见原因：Bun < 1.4.4、磁盘空间不足（每版本约 190 MB）、
@@ -68,7 +74,7 @@ bun patch.ts probe "某段英文"  # 看这个字符串每处出现的角色与�
 扫描工具找错了目标。新版已改为向补丁器询问路径；若仍出现，显式指定：
 
 ```bash
-export OMP_ZH_SRC=/path/to/dist/cli.js   # 或 OMP_PKG=/path/to/package
+export OMP_PKG=/path/to/dist/cli.js   # 或 OMP_PKG=/path/to/package
 ```
 
 **`Bun runtime must be >= 1.4.4`**
@@ -89,7 +95,7 @@ export OMP_ZH_SRC=/path/to/dist/cli.js   # 或 OMP_PKG=/path/to/package
 ## 还原与备份
 
 ```bash
-./omp-zh.sh restore      # 还原官方英文版（同时删除预编译二进制）
+./omp-zh.sh restore      # 停止监听并还原英文版（同时删除预编译二进制）
 ./omp-zh.sh list         # 列出备份
 ```
 
