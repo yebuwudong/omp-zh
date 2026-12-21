@@ -45,8 +45,27 @@
 
 import type { TextMatches } from "./tools/anchor-worker";
 import { auditSource } from "./tools/audit.mjs";
-import { parseSync, visitorKeys } from "oxc-parser";
-import { parse } from "@babel/parser";
+import {
+	type AstNode,
+	FORBIDDEN_KEYS,
+	dictGet,
+	normalizeNode,
+	parseSync,
+	visitorKeys,
+} from "./tools/fast-ast";
+import {
+	BANNING_ROLES,
+	DIRECT_ROLES,
+	SPLIT_UI_STRINGS,
+	classifyLiteral,
+	decideAll,
+	groupCollector,
+	isDisplayTemplate,
+	styleWrapperCollector,
+	type KeyVerdict,
+	type Occurrence,
+	type Role,
+} from "./tools/classifier";
 import { enableWatch, disableWatch } from "./tools/watch";
 import { spawn } from "node:child_process";
 import * as crypto from "node:crypto";
@@ -103,6 +122,7 @@ const WORK = import.meta.dir;
 
 const IS_WINDOWS = process.platform === "win32";
 const READ_ONLY = process.argv[2] === "doctor";
+const NO_LAUNCHER_REFRESH = new Set(["doctor", "verify", "anchors", "probe", "report", "path", "status"]).has(process.argv[2] ?? "");
 const launcherPath = path.join(LAUNCHER_DIR, IS_WINDOWS ? "omp-zh.cmd" : "omp-zh");
 const sidecarCliPath = (version: string): string =>
 	path.join(SIDECAR_ROOT, version, "node_modules", "@oh-my-pi", "pi-coding-agent", "dist", "cli.js");
@@ -307,7 +327,23 @@ const resolveSidecarBun = async (cli: string): Promise<{ exe: string; floor: str
  * was built from.
  */
 const nativeBinaryPath = (version: string): string =>
-	path.join(SIDECAR_ROOT, version, "omp-zh-native");
+	path.join(SIDECAR_ROOT, version, IS_WINDOWS ? "omp-zh-native.exe" : "omp-zh-native");
+
+/**
+ * Tiny stamp file written once `omp-zh-native` is compiled and verified for the
+ * currently installed official `omp`. The POSIX launcher uses shell builtin
+ * `stat` comparisons (`[ ! "$PINNED_OMP" -nt "$PINNED_STAMP" ]`) to exec the
+ * native binary directly with zero subprocess forks, bypassing `omp --version`
+ * (~313MB cold read) and `bun --version` (~100MB cold read).
+ */
+const fastpathStampPath = (version: string): string =>
+	path.join(SIDECAR_ROOT, version, ".omp-zh-fastpath");
+
+const touchFastpathStamp = async (version: string, sourceHash = ""): Promise<void> => {
+	const stamp = fastpathStampPath(version);
+	await fs.mkdir(path.dirname(stamp), { recursive: true });
+	await Bun.write(stamp, `${version}\n${sourceHash}\n`);
+};
 
 /**
  * Remove sidecar directories for versions other than the ones still in use.
@@ -413,61 +449,72 @@ const newerVersion = (a: string, b: string): boolean => {
  * Best-effort by design: any failure leaves the JS path working, because a
  * slower Chinese UI beats no Chinese UI.
  */
-const compileNative = async (cli: string, version: string, expectedHash?: string): Promise<string | undefined> => {
-	if (process.env.OMP_ZH_NO_NATIVE === "1") return undefined;
-	// Windows CMD launchers use the JS runtime, so compiling here adds no benefit.
-	if (IS_WINDOWS) {
-		console.error("Windows 启动器使用 Bun 直接运行 JS，跳过可选字节码预编译。");
+interface CompileNativeOptions {
+	target?: string;
+	outfile?: string;
+	noPgo?: boolean;
+	noPrebuilt?: boolean;
+}
+
+const currentPlatformSlug = (): string | undefined => {
+	const osMap: Record<string, string> = { linux: "linux", darwin: "darwin", win32: "windows" };
+	const archMap: Record<string, string> = { x64: "x64", arm64: "arm64" };
+	const p = osMap[process.platform];
+	const a = archMap[process.arch];
+	return p && a ? `${p}-${a}` : undefined;
+};
+
+/**
+ * Best-effort download of a matching precompiled binary from GitHub Releases.
+ *
+ * Strictly verifies BOTH:
+ *   1. `manifest.patchedCliSha256 === sourceHash` — guarantees byte-identical
+ *      translations/patches (local dict edits automatically build locally).
+ *   2. Downloaded binary SHA-256 matches the release manifest + executable magic.
+ */
+const fetchPrebuiltNative = async (
+	version: string,
+	sourceHash: string,
+	destination: string,
+): Promise<string | undefined> => {
+	if (process.env.OMP_ZH_PREBUILT === "0" || process.env.OMP_ZH_LOCAL_BUILD === "1") return undefined;
+	const slug = currentPlatformSlug();
+	if (!slug) return undefined;
+	const repo = process.env.OMP_ZH_PREBUILT_REPO ?? "yebuwudong/omp-zh";
+	const baseUrl = `https://github.com/${repo}/releases/download/omp-${version}`;
+	try {
+		const res = await fetch(`${baseUrl}/manifest-release.json`, { signal: AbortSignal.timeout(4000) });
+		if (!res.ok) return undefined;
+		const manifest = await res.json() as {
+			version?: string;
+			patchedCliSha256?: string;
+			assets?: Record<string, { file: string; sha256: string }>;
+		};
+		if (manifest.patchedCliSha256 !== sourceHash) return undefined;
+		const entry = manifest.assets?.[slug];
+		if (!entry?.file || !/^[a-f0-9]{64}$/.test(entry.sha256)) return undefined;
+		console.error(`命中官方预编译发布（omp-${version} / ${slug}），正在下载……`);
+		const binRes = await fetch(`${baseUrl}/${entry.file}`, { signal: AbortSignal.timeout(120_000) });
+		if (!binRes.ok) return undefined;
+		const buf = new Uint8Array(await binRes.arrayBuffer());
+		const actualHash = crypto.createHash("sha256").update(buf).digest("hex");
+		if (actualHash !== entry.sha256 || !isNativeBinary(buf)) {
+			console.error("预编译产物校验未通过，改用本地编译。");
+			return undefined;
+		}
+		const tmp = `${destination}.${process.pid}.dl.tmp`;
+		await Bun.write(tmp, buf);
+		await makeExecutable(tmp);
+		await fs.rename(tmp, destination);
+		await touchFastpathStamp(version, sourceHash);
+		console.error(`已安装预编译二进制：${destination}`);
+		return destination;
+	} catch {
 		return undefined;
 	}
-	const destination = nativeBinaryPath(version);
-	const out = `${destination}.${process.pid}.tmp`;
-	const sourceHash = expectedHash ?? sha256(await readBundle(cli));
-	// cwd must be inside the sidecar so `bun build` resolves the package's own
-	// dependencies (`@oh-my-pi/pi-natives/vcs` and friends); from an unrelated
-	// directory the build dies with "Could not resolve".
-	const cwd = path.dirname(path.dirname(path.dirname(path.dirname(path.dirname(cli)))));
-	const distDir = path.dirname(cli);
-	// Upstream 18.11.x reads static files from `import.meta.dir` at runtime
-	// (compressed rule/model corpora, markdown renderer, docs index). A
-	// `--compile` binary mounts its JS at `/$bunfs/root/`, which is also where
-	// `import.meta.dir` resolves, so every sibling asset must be embedded with
-	// `--asset` under its bare file name — passing the directory embeds nothing,
-	// because bun only inlines assets the entry imports. The .node native addon
-	// is deliberately excluded: it resolves through ~/.omp/natives/<version>/
-	// instead and must be copied there separately.
-	// Only regular files are embeddable. The backup directory the patcher writes
-	// next to the bundle (`dist/.omp-zh-backup/`) is a directory: handing it to
-	// `bun build` makes bun treat it as an entry point and abort with
-	// "ModuleNotFound resolving .../.omp-zh-backup (entry point)".
-	const assets = (await fs.readdir(distDir, { withFileTypes: true }))
-		.filter(e => e.isFile() && e.name !== "cli.js" && e.name !== "types" && !e.name.endsWith(".node"))
-		.map(e => ["--asset", path.join(distDir, e.name)]);
-	if (assets.length === 0) {
-		console.error("警告：产物目录没有可嵌入的静态资源，编译产物可能只能用于 --version");
-	}
-	console.error(`正在预编译字节码二进制（含 ${assets.length} 个静态资源）：${out} …`);
-	// The compiled binary embeds the bun that built it, and the sidecar aborts
-	// on a bun older than its engine floor. So the build must run with a bun
-	// that satisfies the floor, not with whatever `bun` is on PATH.
-	const { exe: bunExe } = await resolveSidecarBun(cli);
-	const proc = Bun.spawnSync(
-		[bunExe, "build", "--compile", "--bytecode", "--format=esm", ...assets.flat(), cli, "--outfile", out],
-		{ cwd, stdout: "ignore", stderr: "pipe" },
-	);
-	if (proc.exitCode !== 0 || !existsSync(out)) {
-		await fs.rm(out, { force: true });
-		const why = proc.stderr.toString().trim().split("\n").pop() ?? `exit ${proc.exitCode}`;
-		console.error(`预编译失败，继续使用 JS 路径（启动稍慢）：${why}`);
-		return undefined;
-	}
-	await makeExecutable(out);
-	// The bundle loads its native addon from `~/.omp/natives/<version>/`, a
-	// path outside the binary — inside it the addon request resolves to the
-	// virtual `/$bunfs/` root, which cannot hold a `.node` dlopen target. The
-	// sidecar's node_modules ships the platform addon, so place a copy where
-	// the loader looks. Best-effort: its absence only breaks features that
-	// need the addon, and upstream's own binary install has the same layout.
+};
+
+const copySidecarNativeAddons = async (cwd: string, distDir: string, version: string): Promise<void> => {
 	const addon = (await fs.readdir(distDir).catch(() => [] as string[])).length > 0
 		? (await Array.fromAsync(
 			new Bun.Glob("**/*.node").scan({ cwd: path.join(cwd, "node_modules"), onlyFiles: true }),
@@ -482,12 +529,125 @@ const compileNative = async (cli: string, version: string, expectedHash?: string
 		}
 		console.error(`原生插件 → ${nativesDir}（${addon.length} 个）`);
 	}
-	// A restore or another patch may have replaced cli.js during the build.
-	if (sha256(await readBundle(cli)) !== sourceHash) {
+};
+
+const compileNative = async (
+	cli: string,
+	version: string,
+	expectedHash?: string,
+	opts: CompileNativeOptions = {},
+): Promise<string | undefined> => {
+	if (process.env.OMP_ZH_NO_NATIVE === "1") return undefined;
+	const destination = opts.outfile ? path.resolve(opts.outfile) : nativeBinaryPath(version);
+	const sourceHash = expectedHash ?? sha256(await readBundle(cli));
+	// cwd must be inside the sidecar so `bun build` resolves the package's own
+	// dependencies (`@oh-my-pi/pi-natives/vcs` and friends); from an unrelated
+	// directory the build dies with "Could not resolve".
+	const cwd = path.dirname(path.dirname(path.dirname(path.dirname(path.dirname(cli)))));
+	const distDir = path.dirname(cli);
+
+	// Place the platform `.node` addon in `~/.omp/natives/<version>/` before
+	// PGO tracing or prebuilt download so the binary can dlopen it immediately.
+	if (!opts.target) {
+		await copySidecarNativeAddons(cwd, distDir, version);
+	}
+
+	// Fast path: reuse byte-identical prebuilt release binary when available.
+	if (!opts.target && !opts.outfile && !opts.noPrebuilt) {
+		const prebuilt = await fetchPrebuiltNative(version, sourceHash, destination);
+		if (prebuilt) return prebuilt;
+	}
+
+	const out = `${destination}.${process.pid}.tmp`;
+	// Only regular files are embeddable. The backup directory the patcher writes
+	// next to the bundle (`dist/.omp-zh-backup/`) is a directory: handing it to
+	// `bun build` makes bun treat it as an entry point and abort with
+	// "ModuleNotFound resolving .../.omp-zh-backup (entry point)".
+	const assets = (await fs.readdir(distDir, { withFileTypes: true }))
+		.filter(e => e.isFile() && e.name !== "cli.js" && e.name !== "types" && !e.name.endsWith(".node"))
+		.map(e => ["--asset", path.join(distDir, e.name)]);
+	if (assets.length === 0) {
+		console.error("警告：产物目录没有可嵌入的静态资源，编译产物可能只能用于 --version");
+	}
+	const targetArgs = opts.target ? [`--target=${opts.target}`] : [];
+	console.error(`正在预编译字节码二进制（含 ${assets.length} 个静态资源${opts.target ? `，目标 ${opts.target}` : ""}）：${out} …`);
+	// The compiled binary embeds the bun that built it, and the sidecar aborts
+	// on a bun older than its engine floor. So the build must run with a bun
+	// that satisfies the floor, not with whatever `bun` is on PATH.
+	const { exe: bunExe } = await resolveSidecarBun(cli);
+	const baseBuildArgs = [
+		"build", "--compile", "--bytecode", "--format=esm",
+		"--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig",
+		...targetArgs, ...assets.flat(), cli,
+	];
+	const proc = Bun.spawnSync([bunExe, ...baseBuildArgs, "--outfile", out], {
+		cwd, stdout: "ignore", stderr: "pipe",
+	});
+	if (proc.exitCode !== 0 || !existsSync(out)) {
 		await fs.rm(out, { force: true });
+		const why = proc.stderr.toString().trim().split("\n").pop() ?? `exit ${proc.exitCode}`;
+		console.error(`预编译失败，继续使用 JS 路径（启动稍慢）：${why}`);
 		return undefined;
 	}
-	await fs.rename(out, destination);
+	await makeExecutable(out);
+
+	// Pass 2 (PGO bytecode layout): record startup execution order via
+	// BUN_BYTECODE_ORDER_OUT and repack bytecode contiguously so the OS kernel
+	// faults far fewer pages on cold start (~15–30ms faster cold start on disk).
+	let finalOut = out;
+	const enablePgo = !opts.target && !opts.noPgo && process.env.OMP_ZH_NO_PGO !== "1";
+	if (enablePgo) {
+		const orderPrefix = path.join(os.tmpdir(), `omp-zh-order-${process.pid}`);
+		const tracePlans: [string[], string][] = [
+			[["--version"], `${orderPrefix}-1.txt`],
+			[["--help"], `${orderPrefix}-2.txt`],
+			[["models", "--help"], `${orderPrefix}-3.txt`],
+		];
+		const orderFiles: string[] = [];
+		try {
+			for (const [traceArgs, orderFile] of tracePlans) {
+				const tr = Bun.spawnSync([out, ...traceArgs], {
+					stdout: "ignore",
+					stderr: "ignore",
+					timeout: 10_000,
+					env: { ...process.env, BUN_BYTECODE_ORDER_OUT: orderFile },
+				});
+				if (tr.exitCode === 0 && existsSync(orderFile) && (await fs.stat(orderFile)).size > 0) {
+					orderFiles.push(orderFile);
+				}
+			}
+			if (orderFiles.length > 0) {
+				const pgoOut = `${destination}.${process.pid}.pgo.tmp`;
+				const pgoProc = Bun.spawnSync(
+					[bunExe, ...baseBuildArgs, `--bytecode-order=${orderFiles.join(",")}`, "--outfile", pgoOut],
+					{ cwd, stdout: "ignore", stderr: "pipe" },
+				);
+				if (pgoProc.exitCode === 0 && existsSync(pgoOut)) {
+					await makeExecutable(pgoOut);
+					await fs.rm(out, { force: true });
+					finalOut = pgoOut;
+					console.error(`已完成 PGO 字节码布局优化（${orderFiles.length} 组启动采样）`);
+				} else {
+					await fs.rm(pgoOut, { force: true });
+				}
+			}
+		} catch {
+			// Best-effort: keep the Pass 1 binary if PGO tracing is unsupported.
+		} finally {
+			for (const [, f] of tracePlans) await fs.rm(f, { force: true }).catch(() => {});
+		}
+	}
+
+	// A restore or another patch may have replaced cli.js during the build.
+	if (!opts.outfile && sha256(await readBundle(cli)) !== sourceHash) {
+		await fs.rm(finalOut, { force: true });
+		return undefined;
+	}
+	await fs.mkdir(path.dirname(destination), { recursive: true });
+	await fs.rename(finalOut, destination);
+	if (!opts.outfile && !opts.target) {
+		await touchFastpathStamp(version, sourceHash);
+	}
 	console.error(`已生成字节码二进制：${destination}`);
 	return destination;
 };
@@ -503,18 +663,26 @@ const compileNative = async (cli: string, version: string, expectedHash?: string
  * omp is 18.10.1 but omp-zh is still on 18.10.0" report. Resolve the version at
  * launch time instead: prefer the sidecar matching the installed omp, fall
  * back to the newest patched sidecar, and say so when neither is patched.
+ *
+ * Fast path (cold-start optimization): when the pinned native binary is fresh
+ * (`-nt cli.js`) and the installed official `omp` executable has NOT been
+ * updated since our fast-path stamp was written (`[ ! "$PINNED_OMP" -nt "$PINNED_STAMP" ]`),
+ * exec the native binary immediately using shell builtins ONLY (zero forks,
+ * zero 313MB `omp --version` cold read, zero 100MB `bun --version` cold read).
  */
-const writeLauncher = async (cli: string): Promise<string> => {
+const writeLauncher = async (cli: string, version?: string, pinnedOmp?: string): Promise<string> => {
 	await fs.mkdir(LAUNCHER_DIR, { recursive: true });
 	const launcher = launcherPath;
 	// The launcher must run the sidecar on a bun that satisfies the sidecar's
 	// engine floor; the bun that happens to be on PATH often does not.
 	const { exe: bunExe, floor } = await resolveSidecarBun(cli);
+	const nativeExe = version ? nativeBinaryPath(version) : undefined;
 	if (IS_WINDOWS) {
-		const linked = await linkLaunchers(launcher, cli, bunExe, [LAUNCHER_DIR], true);
+		const linked = await linkLaunchers(launcher, cli, bunExe, [LAUNCHER_DIR], true, nativeExe);
 		if (!linked.length) throw new Error(`cannot create or refresh generated launcher: ${launcher}`);
 		return launcher;
 	}
+	const pinnedStamp = version ? fastpathStampPath(version) : "";
 	// The embedded script is POSIX sh and must stay portable: macOS ships BSD
 	// userland, so `sort -V` and `sed` back-reference greediness both bite.
 	// Version comparison goes through awk (POSIX) and extraction through
@@ -523,6 +691,20 @@ const writeLauncher = async (cli: string): Promise<string> => {
 		`#!/bin/sh\n` +
 		`# Generated by omp-zh. Runs the patched omp bundle.\n` +
 		`# Uses an absolute bun path so the launcher works without ~/.bun/bin on PATH.\n` +
+		`PINNED_OMP=${JSON.stringify(pinnedOmp ?? "")}\n` +
+		`PINNED_NATIVE=${JSON.stringify(nativeExe ?? "")}\n` +
+		`PINNED_CLI=${JSON.stringify(cli)}\n` +
+		`PINNED_STAMP=${JSON.stringify(pinnedStamp)}\n` +
+		`\n` +
+		`# Fast path: zero subprocess forks (shell builtin stat checks only).\n` +
+		`# Skips spawning official omp (--version, ~313MB) and bun (--version, ~100MB)\n` +
+		`# on every launch. Automatically falls through whenever omp is upgraded,\n` +
+		`# cli.js is re-patched, or the precompiled binary is missing/stale.\n` +
+		`if [ -n "$PINNED_NATIVE" ] && [ -x "$PINNED_NATIVE" ] && [ "$PINNED_NATIVE" -nt "$PINNED_CLI" ] && \\\n` +
+		`   [ -n "$PINNED_OMP" ] && [ -e "$PINNED_OMP" ] && [ -f "$PINNED_STAMP" ] && [ ! "$PINNED_OMP" -nt "$PINNED_STAMP" ]; then\n` +
+		`\texec "$PINNED_NATIVE" "$@"\n` +
+		`fi\n` +
+		`\n` +
 		`BUN=${JSON.stringify(bunExe)}\n` +
 		`[ -x "$BUN" ] || BUN=bun\n` +
 		`# Minimum bun the sidecar accepts (engines.bun of the pinned release).\n` +
@@ -545,21 +727,14 @@ const writeLauncher = async (cli: string): Promise<string> => {
 		`\n` +
 		`sidecar_js() { echo "$RUNTIME_ROOT/$1/node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js"; }\n` +
 		`sidecar_native() { echo "$RUNTIME_ROOT/$1/omp-zh-native"; }\n` +
-		`# A standalone binary embeds the bytecode, so it starts ~4x faster than\n` +
-		`# handing the 30MB bundle to bun.\n` +
-		`#\n` +
 		`# Validity is checked by file shape, never by running it: actually invoking\n` +
-		`# the binary to probe it costs ~0.19s, which would be paid on every single\n` +
-		`# launch and eat most of the 0.35s→0.13s saving. A truncated or wrongly\n` +
-		`# compiled file is caught by its ELF/PE magic plus the size floor instead.\n` +
+		`# the binary to probe it costs ~0.15s on every launch. Check executable bit,\n` +
+		`# size floor (>1MB), and ELF / Mach-O / PE header magic in one read.\n` +
 		`native_ok() {\n` +
-		`\t[ -f "$1" ] || return 1\n` +
-		`\t[ -s "$1" ] || return 1\n` +
-		`\t# Bytecode binaries are ~190MB; anything tiny is a stub or a failed build.\n` +
+		`\t[ -x "$1" ] && [ -f "$1" ] || return 1\n` +
 		`\t[ "$(wc -c <"$1" 2>/dev/null || echo 0)" -gt 1000000 ] || return 1\n` +
-		`\t# ELF (\\177ELF) or PE (MZ) header, read as two leading bytes.\n` +
-		`\t[ "$(dd if="$1" bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d ' \\n')" = "7f45" ] && return 0\n` +
-		`\t[ "$(dd if="$1" bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d ' \\n')" = "4d5a" ] && return 0\n` +
+		`\tHDR=$(dd if="$1" bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n` +
+		`\tcase "$HDR" in 7f45|4d5a|cffa|cefa|feed|cafe) return 0 ;; esac\n` +
 		`\treturn 1\n` +
 		`}\n` +
 		`# Freshness guards the upgrade case: rewriting cli.js makes an older binary\n` +
@@ -590,11 +765,6 @@ const writeLauncher = async (cli: string): Promise<string> => {
 		`\tif [ -n "$NATIVE" ] || is_patched "$CAND"; then CLI="$CAND"; CHOSEN_VER="$WANT"; fi\n` +
 		`fi\n` +
 		`if [ -z "$CLI" ] && [ -z "$WANT_HAS_SIDECAR" ]; then\n` +
-		`\t# No usable sidecar for the installed version: apply has not been re-run\n` +
-		`\t# since the upgrade. Use the newest sidecar that actually carries the\n` +
-		`\t# patch so the UI stays Chinese instead of dropping to English — and say\n` +
-		`\t# so, because running an older release silently is how "官方 18.10.1、\n` +
-		`\t# omp-zh 还停在 18.10.0" goes unnoticed.\n` +
 		`\tBEST_VER=""\n` +
 		`\tfor DIR in "$RUNTIME_ROOT"/*/; do\n` +
 		`\t\t[ -d "$DIR" ] || continue\n` +
@@ -622,8 +792,10 @@ const writeLauncher = async (cli: string): Promise<string> => {
 		`\tfi\n` +
 		`\techo "        请等待自动汉化完成后重新启动。若持续未完成，请查看 \${HOME}/.omp-zh/watch/watch.log 或手动执行 \${HOME}/.omp-zh/omp-zh.sh apply" >&2\n` +
 		`fi\n` +
-		`# Fail fast when the bun at hand is older than the sidecar's floor: the\n` +
-		`# sidecar aborts with "Bun runtime must be >= X" and hides the real cause.\n` +
+		`# Prefer the standalone bytecode binary (embeds its own Bun runtime, so no\n` +
+		`# need to spawn "$BUN --version" before exec).\n` +
+		`if [ -n "$NATIVE" ]; then exec "$NATIVE" "$@"; fi\n` +
+		`# JS fallback: fail fast when the bun at hand is older than the sidecar floor.\n` +
 		`if [ -n "$REQUIRED_BUN" ]; then\n` +
 		`\tBVER=$("$BUN" --version 2>/dev/null | grep -oE '[0-9]+\\.[0-9]+\\.[0-9]+' | head -n1)\n` +
 		`\tif [ -n "$BVER" ]; then\n` +
@@ -631,8 +803,6 @@ const writeLauncher = async (cli: string): Promise<string> => {
 		`\t\t[ "$OK" = 1 ] || { echo "omp-zh: bun 版本过低（需要 >= $REQUIRED_BUN，实际 $BVER）" >&2; exit 1; }\n` +
 		`\tfi\n` +
 		`fi\n` +
-		`# Prefer the bytecode binary; fall back to bun reading the JS bundle.\n` +
-		`if [ -n "$NATIVE" ]; then exec "$NATIVE" "$@"; fi\n` +
 		`exec "$BUN" "$CLI" "$@"\n`;
 	await Bun.write(launcher, body);
 	await makeExecutable(launcher);
@@ -666,8 +836,8 @@ const USER_BIN_DIRS = IS_WINDOWS
 		path.join(os.homedir(), "bin"),
 	];
 
-const linkLauncherIntoPath = (launcher: string, cli: string): Promise<string[]> =>
-	linkLaunchers(launcher, cli, BUN_PATH, USER_BIN_DIRS, IS_WINDOWS);
+const linkLauncherIntoPath = (launcher: string, cli: string, version?: string): Promise<string[]> =>
+	linkLaunchers(launcher, cli, BUN_PATH, USER_BIN_DIRS, IS_WINDOWS, version ? nativeBinaryPath(version) : undefined);
 
 /**
  * Follow a Windows/npm wrapper script to the JS bundle it actually runs.
@@ -742,10 +912,13 @@ const resolveBinaryTarget = async (exe: string): Promise<OmpTarget> => {
 	}
 	const version = probeVersion(exe) ?? await bundleVersion(exe);
 	if (!version) throw new Error(`cannot determine omp version from ${exe}`);
-	if (READ_ONLY) return { cliPath: sidecarCliPath(version), kind: "sidecar", version, launcher: launcherPath };
+	const existingCli = sidecarCliPath(version);
+	if (READ_ONLY || (NO_LAUNCHER_REFRESH && existsSync(existingCli))) {
+		return { cliPath: existingCli, kind: "sidecar", version, launcher: launcherPath };
+	}
 	const cli = await materializeSidecar(version);
-	const launcher = await writeLauncher(cli);
-	const linked = await linkLauncherIntoPath(launcher, cli);
+	const launcher = await writeLauncher(cli, version, exe);
+	const linked = await linkLauncherIntoPath(launcher, cli, version);
 	console.error(`已生成启动器：${launcher}`);
 	if (linked.length > 0) {
 		console.error(`启动器可用：${linked.join("、")}`);
@@ -982,376 +1155,8 @@ const DICT_VAR = "__omp_i18n_d";
 const VAL_VAR = "__omp_i18n_vd";
 const FLAG_VAR = "__omp_i18n_on";
 
-// ── AST plumbing ────────────────────────────────────────────────────────────
-
-interface AstNode {
-	type: string;
-	start?: number | null;
-	end?: number | null;
-	[key: string]: unknown;
-}
-
-const isAstNode = (v: unknown): v is AstNode =>
-	typeof v === "object" && v !== null && typeof (v as { type?: unknown }).type === "string";
-
-const nameOf = (node: AstNode | undefined): string =>
-	node === undefined ? "" : String(node.name ?? "");
-
-const propKeyOf = (node: AstNode): string => {
-	const key = node.key as AstNode | undefined;
-	if (!key) return "";
-	if (key.type === "Identifier") return String(key.name ?? "");
-	return key.type === "StringLiteral" ? String(key.value ?? "") : "";
-};
-
-const propNameOf = (member: AstNode | undefined): string => {
-	if (!member || member.type !== "MemberExpression") return "";
-	if (member.computed) return "";
-	return nameOf(member.property as AstNode | undefined);
-};
-
-// ── role tables ─────────────────────────────────────────────────────────────
-
-const CMP_OPS: Record<string, true> = {
-	"==": true, "===": true, "!=": true, "!==": true, "<": true, ">": true, "<=": true, ">=": true,
-};
-const LOGIC_CALLS: Record<string, true> = {
-	includes: true, startsWith: true, endsWith: true, indexOf: true, lastIndexOf: true, search: true,
-	match: true, matchAll: true, test: true, exec: true, split: true, replace: true, replaceAll: true,
-	localeCompare: true, charAt: true, slice: true, substring: true, equals: true, has: true, get: true,
-	join: true, concat: true, filter: true, find: true, some: true, every: true, map: true, reduce: true,
-};
-const MUTATE_CALLS: Record<string, true> = {
-	add: true, push: true, unshift: true, splice: true, set: true, insert: true, append: true, define: true,
-};
-/**
- * Theme/style helpers whose string arguments are rendered, verified against
- * upstream bundles: `fg`/`bold`/`dim`/`showStatus`/`showWarning`/... all
- * forward their text to the TUI. Minified names (`st`, `ts`, ...) are NOT
- * listed here even when they look display-ish — several of them are pure
- * data transforms (`e_`, `sZ`), so a name-based guess is unsafe at bundle
- * level. Unknown call sites fall through to `other`, which is only trusted
- * for phrase-like keys that appear exclusively outside logic roles.
- */
-const STYLE_CALLS: Record<string, true> = {
-	fg: true, bg: true, bold: true, dim: true, italic: true, underline: true, strikethrough: true,
-	inverse: true, muted: true, accent: true, success: true, error: true, warning: true, info: true, hint: true,
-	showStatus: true, showWarning: true, showError: true, showInfo: true, setStatus: true, output: true,
-	notice: true, notify: true, toast: true, print: true, log: true, write: true, render: true,
-	// `pe` is the bundle's visible-width helper; its argument is the very string
-	// that gets rendered, so localizing it keeps the measurement correct.
-	pe: true,
-};
-/** Calls that consume a string as data (lookup key, comparison basis, persisted value). */
-const DATA_CALLS: Record<string, true> = {
-	set: true, get: true, has: true, add: true, define: true, defineProperty: true, getOwnPropertyDescriptor: true,
-	getModelRole: true, setSessionName: true, appendModeChange: true,
-};
-/**
- * Sibling property names that mark the enclosing object as model-facing
- * (tool definitions and their JSON-Schema parameters). Those descriptions are
- * part of the prompt, so translating them changes agent behavior — never touch
- * them, even when the text looks like ordinary copy.
- */
-const MODEL_FACING_SIBLINGS: Record<string, true> = {
-	parameters: true, inputSchema: true, loadMode: true,
-	// NOTE: `summary` is intentionally absent. It is a *tool schema* sibling
-	// (model-facing docs) in some objects and a *capability summary* shown in
-	// `omp --help` in others. Treating it as universally model-facing is what
-	// kept 33 capability lines English while every gap report said 0. The
-	// capability objects are told apart by their sibling `defaultState`
-	// (see classifyCapabilitySummary below); everywhere else `summary` is
-	// simply a display key.
-};
-/** Sibling property names that mark the enclosing object as a UI descriptor. */
-const UI_MARKERS: Record<string, true> = {
-	tab: true, group: true, currentValue: true, value: true, values: true, options: true,
-	category: true, icon: true, handle: true, handleTui: true, aliases: true, acpDescription: true,
-};
-const DISPLAY_KEYS: Record<string, true> = {
-	label: true, description: true, title: true, displayName: true, placeholder: true, hint: true,
-	subtitle: true, helpText: true, emptyText: true, tooltip: true, about: true, notice: true,
-	caption: true, detail: true, warning: true, heading: true, message: true, text: true,
-	selectorText: true, tips: true, footer: true, header: true,
-	// Keyboard-shortcut panel rows: `{keys:[…], action:"Move by word"}`.
-	// `action` was absent, so the whole panel rendered from untranslated
-	// literals even though every phrase had a dictionary entry.
-	action: true,
-	// Styled inline spans: `{s:"muted", t:"navigate"}`. `t` carries the rendered
-	// text of hint bars and status fragments — the `/` history footer
-	// ("↑/↓ navigate · ⏎ select · ⌫ 末尾删除 · Esc cancel") was half English
-	// because only the parts spelled as whole literals were seen.
-	t: true,
-	// Command/tool documentation strings that reach the `/` menu.
-	doc: true,
-	// Descriptive leads and empty-state text.
-	lead: true, empty: true, contextNote: true, note: true, head: true,
-	// Capability/feature summaries (`{debug:{summary:"Debug a running process
-	// over DAP"}}`). These reach `omp --help` verbatim but had no display key,
-	// so the classifier marked them `skip` and they stayed English while every
-	// gap report said 0.
-	summary: true,
-};
-const SCHEMA_KEYS: Record<string, true> = {
-	inputSchema: true, parameters: true, properties: true, jsonSchema: true, argsSchema: true,
-};
-/**
- * Properties whose values are identities, lookups, or persisted configuration.
- * A key that ever appears in one of these positions is a data token, not copy,
- * so it is never translated — the same English string must keep matching
- * itself on both the producer and the consumer side.
- */
-const DATA_PROPS: Record<string, true> = {
-	default: true, values: true, name: true, id: true, key: true, type: true, kind: true,
-	role: true, value: true, choices: true, enum: true, source: true, target: true, mode: true, op: true,
-	tag: true, category: true, family: true, command: true, path: true, url: true, env: true, dir: true,
-	file: true, action: true, selector: true, variant: true, icon: true, tab: true, scope: true,
-};
-
-/**
- * Text shapes that must not be rewritten: escapes, template placeholders,
- * printf specifiers, embedded code. Leading/trailing spaces are allowed —
- * several UI suffixes ("${sym} for commands") rely on them, and the lookup
- * preserves them verbatim.
- */
-const RISKY_TEXT = /[\\\n\t\r]|\{\{|\}\}|\$\{|%\d|%s|:\/\/|[{}=;`]|^#|^--|^- /;
-
-/* SQL detection lives in tools/sql-guard.ts so the patcher and the safety gate
- * share one definition (see that file for the incident it prevents). */
+// Role tables, AST helpers & classifier live in tools/fast-ast.ts and tools/classifier.ts.
 import { looksLikeSql } from "./tools/sql-guard";
-
-/**
- * JavaScript prototype property names. A plain `dict["__proto__"]` returns
- * `Object.prototype` instead of `undefined`, so the usual `!== undefined`
- * guard silently treats these as dictionary HITS. Wrapping them corrupts real
- * logic: upstream code writes `if (k === "__proto__") continue` to skip
- * prototype-polluting keys, and `k === __omp_i18n_t("__proto__")` compares
- * against `Object.prototype` instead — the guard becomes dead code. Never
- * translate these, whatever the dictionaries say.
- */
-const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
-	"__proto__",
-	"constructor",
-	"prototype",
-	"__defineGetter__",
-	"__defineSetter__",
-	"__lookupGetter__",
-	"__lookupSetter__",
-	"hasOwnProperty",
-	"isPrototypeOf",
-	"propertyIsEnumerable",
-	"toLocaleString",
-	"toString",
-	"valueOf",
-]);
-
-/** Own-property-only lookup; never walks the prototype chain. */
-const dictGet = (dict: Record<string, string>, key: string): string | undefined =>
-	Object.hasOwn(dict, key) && !FORBIDDEN_KEYS.has(key) ? dict[key] : undefined;
-
-/**
- * Strings verified by hand to be pure display despite living in structural
- * positions (help section headers built with `push("USAGE")`, the daemon
- * table header array whose members only feed width math and rendering).
- * Listing them here keeps the general rules strict — `push`, short-token
- * arrays, and mutation calls stay banned for everything else — while these
- * specific labels still get translated.
- */
-const STRUCTURAL_UI_STRINGS: Record<string, true> = {
-	// GitHub ops table (pso): op→title map whose values are rendered as the
-	// tool-call title; keys stay English. Only member is `repo_view` (11 chars,
-	// below the prose threshold) so it needs an explicit entry.
-	"GitHub Repo": true,
-	USAGE: true,
-	COMMANDS: true,
-	ARGUMENTS: true,
-	FLAGS: true,
-	EXAMPLES: true,
-	// Slash-command class field (`class mwt{api;name="annotate";description="..."}`):
-	// the description renders in the "/" completion list, but a ClassBody
-	// field is classified `schema:toolClass` because most such fields are
-	// model-facing tool schemas. This one is UI.
-	"Annotate a diff or text from a file, prompt, latest reply, or session": true,
-	// daemon table header (jJ) — members are rendered verbatim, never compared
-	NAME: true,
-	STATE: true,
-	PID: true,
-	UPTIME: true,
-	RESTARTS: true,
-	COMMAND: true,
-};
-
-/**
- * Roles that render straight to the screen and can be translated on their own,
- * even when the same English text also lives in a data slot elsewhere.
- */
-const SPLIT_SAFE_ROLES: Record<string, true> = {
-	propDisplay: true,
-	classDisplay: true,
-	styleCall: true,
-	assignDisplay: true,
-	groupKey: true,
-	groupArrayElem: true,
-};
-
-/**
- * Keys whose display copies are translated while their data copies stay
- * English (`SPLIT_SAFE_ROLES` only). Each entry was hand-audited with
- * `bun patch.ts probe <key>`: the display occurrences are pure labels (settings
- * rows, tab bar, tool renderers, sidebar groups), and the remaining occurrences
- * are lookup keys, persisted names, or protocol identifiers that must not move
- * (shellcheck `language:"Shell"`, todo phase `name:"Todos"`, TMDB `P178`,
- * tool-class `label="Debug"`).
- *
- * Without this list the conservative rule applies: a single data/identity
- * occurrence skips the whole key to avoid splitting one value across two
- * languages.
- */
-const SPLIT_UI_STRINGS: Record<string, true> = {
-	// Model picker tabs and kind filter: both render as labels, but the same
-	// words also appear in `kind==="all"` comparisons and conditional returns.
-	"All models": true,
-	Kind: true,
-	Chat: true,
-	// Settings section headers inside a tab (`ui:{tab:"x",group:"General"}`).
-	// The same word also appears in TAB_GROUPS (an ordering array compared with
-	// indexOf), so the conservative rule skips the whole key; only the
-	// rendered occurrence may be translated, the array element stays English.
-	General: true,
-	Input: true,
-	Bash: true,
-	Speech: true,
-	Stream: true,
-	Compaction: true,
-	"Rules (TTSR)": true,
-	Experimental: true,
-	"Startup & Updates": true,
-	Power: true,
-	Agent: true,
-	Git: true,
-	Skills: true,
-	Memory: true,
-	"Auto-Learn": true,
-	Mnemopi: true,
-	Hindsight: true,
-	SharpShooter: true,
-	// settings tabs (tab bar labels; also present as category-map returns,
-	// shellcheck language ids and statusline constants — all kept English)
-	Model: true,
-	Context: true,
-	Shell: true,
-	Tools: true,
-	Tasks: true,
-	Providers: true,
-	// settings sidebar groups (also todo phase names / TMDB property names)
-	Composer: true,
-	Thinking: true,
-	Prewalk: true,
-	Vision: true,
-
-	Todos: true,
-	Developer: true,
-	// settings sidebar group (also `super("Theme")` border title, which the
-	// anchor table rewrites separately)
-	Theme: true,
-	// plan-mode options: rendered as choice labels, but also matched as
-	// `P==="..."` decision strings and embedded in markdown option lists
-	"Approve and compact context": true,
-	"Approve and execute": true,
-	"Refine plan": true,
-	// plan/tooling description rendered with a choice label elsewhere
-	"Approve a pending tool call": true,
-	// tool rows in Settings → Tools and the matching tool-call renderers
-	// (also tool-class `label=` display fields, which stay English)
-	Debug: true,
-	Ask: true,
-	Security: true,
-	"Speech Generation": true,
-	"Web Search": true,
-	"AST Grep": true,
-	"AST Edit": true,
-	// command list entry in --help (zwt={description}) vs the model-facing
-	// class static description — only the help copy is translated.
-	"Run the local CDP relay that lets the browser prelude drive your own Chrome tabs": true,
-	// ── v18.10 audit ────────────────────────────────────────────────────────
-	// Short labels whose *only* non-display occurrences are render helpers
-	// (`Eo`/`ih` build a tool-call head, `rn`/`Ko` build buttons, `O` wraps a
-	// span, `le` wraps text) or an identity copy that must stay English
-	// (a discriminator like `k==="File"`, a table-header array, an XML tag).
-	// Each was audited with `bun patch.ts probe <key>`; the split keeps the
-	// identity copy English and translates the rendered one, so no producer /
-	// consumer pair can end up in two languages.
-	//
-	// Deliberately NOT listed, because the label itself is the compared value:
-	//   Abort / Approve / Revise  select() returns the option *label*, and the
-	//                             caller compares it to decide the outcome.
-	//   Authorization             HTTP header name (protocol identifier).
-	//   internal error            error-classification substring.
-	Find: true,
-	Wait: true,
-	Config: true,
-	"Edit…": true,
-	"By parent": true,
-	Diagnostics: true,
-	File: true,
-	" daybreak": true,
-	"Cancel job": true,
-	Command: true,
-	Commit: true,
-	Configure: true,
-	"Copy answer": true,
-	Earlier: true,
-	"empty deletes": true,
-	Filter: true,
-	Flat: true,
-	Fork: true,
-	"IDA Pro": true,
-	Keep: true,
-	Kill: true,
-	Message: true,
-	Path: true,
-	Quit: true,
-	References: true,
-	Refresh: true,
-	Remove: true,
-	Scope: true,
-	"Sign in to your providers": true,
-	Stage: true,
-	Staged: true,
-	Stop: true,
-	"Submit Result": true,
-	Symbols: true,
-	Tiny: true,
-	Toggle: true,
-	"user turns": true,
-	"omp predict": true,
-	// `BUILTIN_TOOL_HELP` capability summaries (`{grep:{summary:…,defaultState:"on"}}`)
-	// reach `omp --help` verbatim. The same text is also a model-facing
-	// `summary` class field on the tool class (`summary="Search file contents
-	// by regex"`), which is classified `schema:toolClass` and bans the whole
-	// key — so `--help` kept two English rows while the gap report said 0.
-	// Allowlisted here: only the propDisplay copy is rewritten, the tool schema
-	// keeps English.
-	"Search file contents by regex": true,
-	"Synthesize an answer from long-term memory": true,
-	// Plan-review tool title (`{action:"apply",name:…,label:"Propose"}`). Its
-	// sibling `labelPresenter("Propose","title")` is handled by an anchor, since
-	// the minified local name (`cgl`) is invisible to role rules and the raw
-	// call expression would otherwise ban the whole key.
-	Propose: true,
-	// Path row span (`{s:"muted",t:" in "}` → "src 位于 /path"). The same literal
-	// is an element of the session-text compression table
-	// (`[[" because of ","∴"],…,[" in ",":"],…]`), where it is a *matching key*
-	// that must stay English — translating it would silently change how session
-	// text is abbreviated, and `tools/regressions.test.ts` rejects wrapped code
-	// fragments. `arrayElem` is not a split-safe role, so only the span moves.
-	" in ": true,
-	// Plan-review tool title (`{action:"discard",name:…,label:"Reject"}`). The
-	// same word is an ACP permission option name
-	// (`{optionId:"reject_once",name:"Reject",kind:"reject_once"}`), which is
-	// protocol identity and must stay English; only the title is copy.
-	Reject: true,
-};
 
 /**
  * Compact settings rows print the raw value (`true`, `auto`, `global`, ...)
@@ -1404,6 +1209,21 @@ const VALUE_LABELS: Record<string, string> = {
 	aggressive: "激进",
 	session: "会话",
 	"per-call": "每次调用",
+	all: "全部",
+	full: "完整",
+	confirm: "确认",
+	idle: "空闲",
+	ask: "询问",
+	preferred: "优先",
+	suggest: "建议",
+	local: "本地",
+	inline: "内联",
+	unset: "未设置",
+	smart: "智能",
+	"one-at-a-time": "逐个",
+	double: "双次",
+	never: "从不",
+	"per-project-tagged": "按项目标记",
 };
 
 /**
@@ -1491,7 +1311,7 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	// reference block rendered by $3e (getExtraHelpText). Wrap the whole
 	// template in the fragment translator so each row resolves through the
 	// dictionary at runtime.
-	{ name: "help epilogue block", find: "function $3e(){return`${H.bold(\"Environment Variables:\")}", replace: `function $3e(){return ${FN_FRAG}(\`\${H.bold("Environment Variables:")}` },
+	{ name: "help epilogue block", find: "function $3e(){return`${H.bold(\"Environment Variables:\")}", replace: `function $3e(){return ${FN_FRAG}(\`\${H.bold(${FN}("Environment Variables:"))}` },
 	// Closing half of the pair above. It exists only to finish the wrapper's
 	// parenthesis, so once templates are rewritten per piece the whole span is
 	// gone — `verify` treats it the same way as every other such anchor.
@@ -1510,6 +1330,11 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	{ name: "help example: export html", find: "`# Export a session file to HTML\n  ${$e} --export ~/.omp/agent/sessions/--path--/session.jsonl`", replace: `${FN_FRAG}(\`# Export a session file to HTML\n  \${$e} --export ~/.omp/agent/sessions/--path--/session.jsonl\`)` },
 	// v18.8 新增的 goal 模式示例。
 	{ name: "help example: goal mode", find: '`# Start working on a goal immediately\n  ${$e} --goal "Investigate the importer"`', replace: `${FN_FRAG}(\`# Start working on a goal immediately\n  \${$e} --goal "Investigate the importer"\`)` },
+	// v19.x 新增的 restore 与 preset 示例。
+	{ name: "help example: restore", find: '`# Pick a session back up after a crash, subagents included\n  ${$e} --restore ~/.omp/agent/sessions/--path--/session.jsonl`', replace: `${FN_FRAG}(\`# Pick a session back up after a crash, subagents included\n  \${$e} --restore ~/.omp/agent/sessions/--path--/session.jsonl\`)` },
+	{ name: "help example: preset", find: '`# Start on a saved model preset\n  ${$e} --preset deep "Help me refactor this code"`', replace: `${FN_FRAG}(\`# Start on a saved model preset\n  \${$e} --preset deep "Help me refactor this code"\`)` },
+	// 内置工具列表中的 `(when ${e.detectedWhen})` 条件说明（例如 find 工具）。
+	{ name: "tool detectedWhen condition", find: 'e.defaultState==="detected"?`${e.summary} (when ${e.detectedWhen})`:e.summary', replace: `e.defaultState==="detected"?\`\${e.summary}\${${FN}(" (when {{cond}})").replace("{{cond}}",e.detectedWhen)}\`:e.summary` },
 	// CLI flag description composed via template interpolation (`--thinking`).
 	// Runtime error/support messages composed via template interpolation.
 	{ name: "cli missing-arg error", find: "`Missing required argument: ${c}`", replace: `${FN_FRAG}(\`Missing required argument: \${c}\`)` },
@@ -1927,7 +1752,7 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	  replace: `if(n==="status")return ${FN_FRAG}(\`Extended context is \${oBs(e)}.\`)`,
 	  // v19.4.0: 状态词不再走 oBs()，直接内联三目；后缀是 `"on"/"off"`。
 	  alts: [{ find: 'if(r==="status")return`Extended context is ${o?"on":"off"}.`',
-	    replace: `if(r==="status")return ${FN_FRAG}(\`Extended context is \${${FN}("on")}/\${${FN}("off")}.\`)` }] },
+	    replace: `if(r==="status")return ${FN_FRAG}(\`Extended context is \${o?${FN}("on"):${FN}("off")}.\`)` }] },
 	// `oBs` returns the raw on/off word; translate at the source so every caller
 	// benefits (`__omp_i18n_t(oBs(e))` would be a non-literal argument).
 	{ name: "extended context state word",
@@ -2043,196 +1868,6 @@ const SEMANTIC_ANCHORS: readonly SemanticAnchor[] = [
 	  entries: { warning: "Warning", error: "Error" } },
 ];
 
-// ── role classification ─────────────────────────────────────────────────────
-
-type Role =
-	| "objKey" | "importSrc" | "directive"
-	| "logic" | "arrayTok" | "mutate" | "schema" | "dataValue"
-	| "groupKey" | "groupArrayElem"
-	| "propDisplay" | "styleCall" | "classDisplay" | "assignDisplay"
-	| "arrayElem" | "other";
-
-interface Occurrence {
-	start: number;
-	end: number;
-	role: Role;
-	via: string;
-	snippet: string;
-}
-
-interface Classified {
-	role: Role;
-	via: string;
-}
-
-const classifyLiteral = (node: AstNode, parents: AstNode[]): Classified => {
-	const parent = parents[parents.length - 1];
-	const grand = parents[parents.length - 2];
-
-	if (parent) {
-		const isMemberish = parent.type === "ObjectProperty" || parent.type === "ObjectMethod" ||
-			parent.type === "ObjectTypeProperty" || parent.type === "ClassProperty" ||
-			parent.type === "ClassMethod" || parent.type === "PropertyDefinition";
-		if (isMemberish && parent.key === node && !parent.computed) return { role: "objKey", via: parent.type };
-		if ((parent.type.startsWith("Import") || parent.type.startsWith("Export")) && parent.source === node) {
-			return { role: "importSrc", via: parent.type };
-		}
-		if (parent.type === "ExpressionStatement" && grand?.type === "Program") return { role: "directive", via: "program" };
-		// `get description(){ return "How long to wait for a prediction; …" }` —
-		// settings rows compute their copy in a getter, so the literal's parent is a
-		// ReturnStatement and the object-literal rule below never sees it. Walk up
-		// to the enclosing getter/method and trust its key: a getter named
-		// `description`/`label`/`hint`/`title` returns copy by definition. The
-		// predicate (value, condition) is not part of the returned text, so this
-		// cannot translate logic.
-		if (parent.type === "ReturnStatement") {
-			for (let i = parents.length - 2; i >= 0 && i >= parents.length - 5; i--) {
-				const q = parents[i];
-				if (q.type === "ObjectMethod" || q.type === "ClassMethod" || q.type === "ClassPrivateMethod") {
-					const key = propKeyOf(q);
-					if (key && DISPLAY_KEYS[key] === true) return { role: "propDisplay", via: `return:get ${key}` };
-					break;
-				}
-				if (q.type === "FunctionDeclaration" || q.type === "FunctionExpression" || q.type === "ArrowFunctionExpression") break;
-			}
-		}
-		if (parent.type === "SwitchCase" && parent.test === node) return { role: "logic", via: "switch" };
-		if (parent.type === "MemberExpression" && !parent.optional && parent.computed && parent.property === node) return { role: "logic", via: "computedMember" };
-		if (parent.type === "NewExpression" && nameOf(parent.callee as AstNode | undefined) === "RegExp") return { role: "logic", via: "regexp" };
-		if (parent.type === "BinaryExpression" && typeof parent.operator === "string" && CMP_OPS[parent.operator] &&
-			(parent.left === node || parent.right === node)) {
-			return { role: "logic", via: "cmp:" + parent.operator };
-		}
-		if (parent.type === "CallExpression" && parent.callee) {
-			const callee = parent.callee as AstNode;
-			const calleeName = callee.type === "MemberExpression"
-				? propNameOf(callee)
-				: nameOf(callee);
-			const isArg = Array.isArray(parent.arguments) && parent.arguments.includes(node);
-			if (isArg && (LOGIC_CALLS[calleeName] || LOGIC_CALLS[nameOf(callee)])) return { role: "logic", via: "call:" + calleeName };
-			if (isArg && (MUTATE_CALLS[calleeName] || MUTATE_CALLS[nameOf(callee)])) return { role: "mutate", via: "call:" + calleeName };
-			if (isArg && DATA_CALLS[calleeName]) return { role: "dataValue", via: "call:" + calleeName };
-			if (isArg && STYLE_CALLS[calleeName]) return { role: "styleCall", via: "style:" + calleeName };
-			// Positional setting descriptors: `oxt("codexResets.autoRedeem5h",
-			// "Codex Auto-Redeem Saved Resets (5h)", "Spend saved …")`. These
-			// build settings rows without any object literal, so the display-key
-			// classifier never sees them and the labels stayed English. Recognise
-			// the *shape* — id-shaped first argument, prose second/third — rather
-			// than hard-coding `oxt`, because the helper is renamed per release
-			// (`_o`, `A`, `KF`, … all appear in the same bundle).
-			if (isArg && parent.callee?.type === "Identifier") {
-				const args = (parent.arguments ?? []) as AstNode[];
-				const first = args[0];
-				const firstIsId = first?.type === "StringLiteral" &&
-					/^[a-z][A-Za-z0-9]*(?:\.[A-Za-z0-9]+)+$/.test(String(first.value));
-				if (firstIsId && args.length >= 2) {
-					const idx = args.indexOf(node);
-					const text = String(node.value ?? "");
-					// Argument 1 is the label, argument 2 the description. Both are
-					// prose when they contain a space or start with a capital.
-					const prose = /\s/.test(text.trim()) && /^[A-Z(]/.test(text.trim());
-					if (idx >= 1 && idx <= 2 && prose) {
-						return { role: "propDisplay", via: `positional:${idx}` };
-					}
-				}
-			}
-		}
-	}
-
-	// schema subtree (model-facing tool docs) and describe() strings
-	for (let i = parents.length - 1; i >= 0 && i >= parents.length - 9; i--) {
-		const p = parents[i];
-		if (!p) break;
-		if (p.type === "ObjectProperty" && !p.computed && SCHEMA_KEYS[propKeyOf(p)]) return { role: "schema", via: "schema:" + propKeyOf(p) };
-		if (p.type === "CallExpression" && Array.isArray(p.arguments) && p.arguments.includes(node)) {
-			const c = p.callee as AstNode | undefined;
-			if (c?.type === "MemberExpression" && propNameOf(c) === "describe") return { role: "schema", via: "describe" };
-		}
-	}
-
-	// identity / persisted-configuration positions: never translate
-	if (parent) {
-		const isDataProp = (parent.type === "ObjectProperty" || parent.type === "ClassProperty" ||
-			parent.type === "PropertyDefinition") && parent.value === node && !parent.computed &&
-			DATA_PROPS[propKeyOf(parent)];
-		// `action` is a protocol token in most places (`{action:"stop"}`) but a
-		// user-visible phrase in the keyboard-shortcut table
-		// (`{keys:[…],action:"Move by word"}`). Decide by shape: a single
-		// lowercase token is a protocol value, multi-word prose is copy.
-		if (isDataProp && propKeyOf(parent) === "action" && parent.value === node) {
-			const text = String(node.value ?? "");
-			const proseShaped = /\s/.test(text.trim()) && /^[A-Z]/.test(text.trim()) &&
-				!/^[a-z]+(?:[._-][a-z]+)*$/.test(text.trim());
-			if (proseShaped) return { role: "propDisplay", via: "prop:action" };
-		}
-		if (isDataProp) return { role: "dataValue", via: "data:" + propKeyOf(parent) };
-		// Array elements of an identity list (values:/choices:/enum:) are config tokens.
-		if (parent.type === "ArrayExpression" && grand) {
-			const isDataArray = (grand.type === "ObjectProperty" || grand.type === "ClassProperty") &&
-				grand.value === parent && !grand.computed && DATA_PROPS[propKeyOf(grand)];
-			if (isDataArray) return { role: "dataValue", via: "dataArray:" + propKeyOf(grand) };
-		}
-		if (parent.type === "VariableDeclarator" && parent.init === node) {
-			const idName = nameOf(parent.id as AstNode | undefined);
-			if (/^[A-Z][A-Z0-9_]*$/.test(idName)) return { role: "dataValue", via: "const:" + idName };
-		}
-	}
-
-	if (parent) {
-		const isValueProp = (parent.type === "ObjectProperty" || parent.type === "ClassProperty" ||
-			parent.type === "PropertyDefinition") && parent.value === node && !parent.computed;
-		if (isValueProp && DISPLAY_KEYS[propKeyOf(parent)]) {
-			// Model-facing tool/parameter documentation must stay English: it is
-			// prompt material, not UI copy. Skip it whenever the enclosing object
-			// carries prompt-side siblings or sits directly in a JSON-Schema
-			// properties block.
-			const enclosing = parents[parents.length - 2];
-			if (enclosing?.type === "ObjectExpression") {
-				const siblings = (enclosing.properties as AstNode[]).filter(p => isAstNode(p) && p.type === "ObjectProperty");
-				const names = siblings.map(propKeyOf);
-				// A tool definition (`{name, label, description, parameters}`) is
-				// model-facing for `description`, but `label` is the tool-call title
-				// rendered in the transcript. Banning the whole object left
-				// `label:"Log Experiment"` English even though the dictionary had
-				// 记录实验 — the only copy in that object a user ever reads.
-				if (propKeyOf(parent) === "label" && names.some(n => MODEL_FACING_SIBLINGS[n])) {
-					return { role: "propDisplay", via: "prop:toolLabel" };
-				}
-				// CLI arg schemas (`ns.string({description, required, ...})` inside the
-				// launchHelp args map) feed `--help`, not the model prompt: the enclosing
-				// object is the argument of an `ns.*` call. Distinguish by shape —
-				// grand is the `messages:` ObjectProperty whose value is the call.
-				const nsCall = grand?.type === "ObjectProperty" &&
-					(grand.value as AstNode | undefined)?.type === "CallExpression" &&
-					((grand.value as AstNode).callee as AstNode | undefined)?.type === "MemberExpression" &&
-					nameOf((((grand.value as AstNode).callee as AstNode).object) as AstNode | undefined) === "ns";
-				if (!nsCall && names.some(n => MODEL_FACING_SIBLINGS[n])) return { role: "schema", via: "modelFacing" };
-				if (grand?.type === "ObjectProperty" && propKeyOf(grand) === "properties") return { role: "schema", via: "jsonSchema" };
-			}
-			if (enclosing?.type === "ClassBody") return { role: "schema", via: "toolClass" };
-			const role: Role = parent.type === "ObjectProperty" ? "propDisplay" : "classDisplay";
-			return { role, via: (role === "propDisplay" ? "prop:" : "class:") + propKeyOf(parent) };
-		}
-		if (parent.type === "AssignmentExpression" && parent.right === node) {
-			const left = parent.left as AstNode | undefined;
-			if (left?.type === "MemberExpression" && !left.computed && DISPLAY_KEYS[propNameOf(left)]) {
-				return { role: "assignDisplay", via: "assign:" + propNameOf(left) };
-			}
-		}
-		if (parent.type === "ArrayExpression") {
-			const elems = (parent.elements as (AstNode | null)[]).filter((e): e is AstNode => e !== null && isAstNode(e));
-			if (elems.length >= 2 && elems.every(e => e.type === "StringLiteral")) {
-				const shortTokens = elems.filter(e => typeof e.value === "string" &&
-					(e.value as string).length <= 14 && !/\s/.test(e.value as string)).length;
-				if (shortTokens / elems.length >= 0.7) return { role: "arrayTok", via: `arrayTok[${elems.length}]` };
-				return { role: "arrayElem", via: `array[${elems.length}]` };
-			}
-			return { role: "arrayElem", via: `arrayMixed[${elems.length}]` };
-		}
-	}
-	return { role: "other", via: parent?.type ?? "?" };
-};
-
 // ── scan ────────────────────────────────────────────────────────────────────
 
 interface TemplateSite {
@@ -2253,104 +1888,7 @@ interface ScanOutcome {
 	templateSites: TemplateSite[];
 }
 
-/**
- * Structural discovery of the two places a settings section name can live:
- *   - `ui.group: "Display"` metadata inside the schema
- *   - the `TAB_GROUPS` object, keyed by tab id, holding arrays of group names
- * Both sides feed `order.indexOf(def.group)`, so they must always be
- * translated together (or not at all) to keep the index match intact.
- */
-interface GroupSites {
-	/** start offsets of string literals that are `group:` property values */
-	propStarts: Set<number>;
-	/** start offsets of string literals inside the TAB_GROUPS arrays */
-	arrayStarts: Set<number>;
-}
 
-const groupCollector = () => {
-	const propStarts = new Set<number>();
-	const arrayStarts = new Set<number>();
-
-	// TAB_GROUPS: an object whose properties are tab ids with string-array values.
-	const isTabGroups = (node: AstNode): boolean => {
-		if (node.type !== "ObjectExpression") return false;
-		const props = (node.properties as AstNode[]).filter(p => isAstNode(p) && p.type === "ObjectProperty");
-		if (props.length < 6) return false;
-		let arraysOfStrings = 0;
-		for (const p of props) {
-			const v = p.value as AstNode | undefined;
-			if (v?.type !== "ArrayExpression") continue;
-			const elems = (v.elements as (AstNode | null)[]).filter((e): e is AstNode => !!e && isAstNode(e));
-			if (elems.length >= 2 && elems.every(e => e.type === "StringLiteral")) arraysOfStrings++;
-		}
-		return arraysOfStrings >= 6;
-	};
-
-	const visit = (node: AstNode): void => {
-		if (node.type === "ObjectProperty") {
-			const key = propKeyOf(node);
-			if (key === "group") {
-				const v = node.value as AstNode | undefined;
-				if (v?.type === "StringLiteral" && typeof v.start === "number") propStarts.add(v.start);
-			}
-		}
-		const candidate = node.type === "ObjectProperty"
-			? node.value as AstNode | undefined
-			: node.type === "VariableDeclarator" || node.type === "AssignmentExpression"
-				? (node.init ?? node.right) as AstNode | undefined
-				: node.type === "CallExpression" && Array.isArray(node.arguments) && node.arguments.length === 1
-					? node.arguments[0] as AstNode | undefined
-					: undefined;
-		if (candidate && isTabGroups(candidate)) {
-			for (const p of (candidate.properties as AstNode[])) {
-				if (!isAstNode(p) || p.type !== "ObjectProperty") continue;
-				const arr = p.value as AstNode | undefined;
-				if (arr?.type !== "ArrayExpression") continue;
-				for (const e of (arr.elements as (AstNode | null)[])) {
-					if (e && isAstNode(e) && e.type === "StringLiteral" && typeof e.start === "number") arrayStarts.add(e.start);
-				}
-			}
-		}
-	};
-	return { visit, propStarts, arrayStarts };
-};
-
-/**
- * Is this template literal in a position whose finished string reaches the
- * screen? Two shapes cover everything the settings panel and overlays render:
- *
- *   - direct value of a display-keyed property (`description:\`...\``);
- *   - the expression returned by a getter for such a key
- *     (`get description(){return \`...\`}`) — the parent chain here is
- *     ReturnStatement → BlockStatement → ObjectMethod/ClassMethod, so the
- *     key lives a few levels up, not on the immediate parent.
- *
- * Plain literals at these positions already flow through the dict scan; the
- * templates are the gap, because a template never equals a dictionary key.
- */
-const isDisplayTemplate = (node: AstNode, parents: AstNode[]): boolean => {
-	const parent = parents[parents.length - 1];
-	if (!parent) return false;
-	const keyIsDisplay = (n: AstNode | undefined): boolean => {
-		if (!n) return false;
-		if (n.type !== "ObjectProperty" && n.type !== "ClassProperty" &&
-			n.type !== "ObjectMethod" && n.type !== "ClassMethod" &&
-			n.type !== "PropertyDefinition" && n.type !== "ClassPrivateMethod") return false;
-		const key = propKeyOf(n);
-		return Boolean(key) && DISPLAY_KEYS[key] === true;
-	};
-	if (parent.value === node && keyIsDisplay(parent)) return true;
-	// getter / method body: walk up to the enclosing member
-	for (let i = parents.length - 1; i >= Math.max(0, parents.length - 4); i--) {
-		const q = parents[i];
-		if (q.type === "ObjectMethod" || q.type === "ClassMethod" ||
-			q.type === "ClassPrivateMethod" || q.type === "PropertyDefinition") {
-			return keyIsDisplay(q);
-		}
-		if (q.type === "ObjectProperty" || q.type === "ClassProperty") break;
-	}
-	return false;
-};
 
 /**
  * Rewrite one template literal so each *static* piece is looked up on its own:
@@ -2524,28 +2062,12 @@ const parseBundle = (code: string) => {
 	return result.program as unknown as AstNode;
 };
 
-// Normalize ESTree nodes before classifying their children. The classifiers
-// inspect siblings and compare references, so retain the original objects.
-const normalize = (node: AstNode): void => {
-	switch (node.type) {
-		case "Literal":
-			if (typeof node.value === "string") node.type = "StringLiteral";
-			break;
-		case "Property":
-			node.type = node.method || node.kind !== "init" ? "ObjectMethod" : "ObjectProperty";
-			break;
-		case "MethodDefinition":
-			node.type = (node.key as AstNode).type === "PrivateIdentifier" ? "ClassPrivateMethod" : "ClassMethod";
-			break;
-		case "PropertyDefinition":
-			node.type = (node.key as AstNode).type === "PrivateIdentifier" ? "ClassPrivateProperty" : "ClassProperty";
-			break;
-	}
-};
+const normalize = normalizeNode;
 
 const scanBundle = (code: string, dict: Record<string, string>, ast = parseBundle(code)): ScanOutcome => {
 	const occurrences = new Map<string, Occurrence[]>();
 	const groups = groupCollector();
+	const styleWrappers = styleWrapperCollector();
 	const blocks: BlockRewrite[] = [];
 	const collectBlock = blockCollector(dict, blocks);
 	const semantic: AstNode[] = [];
@@ -2665,8 +2187,16 @@ const scanBundle = (code: string, dict: Record<string, string>, ast = parseBundl
 				keys = ["key", "params", "body"];
 				break;
 			}
+			case "CallExpression":
+				for (const arg of (node.arguments as AstNode[])) if (arg) normalize(arg);
+				styleWrappers.visitCall(node);
+				keys = ["callee", "arguments"];
+				break;
 			default:
-				if (node.type === "VariableDeclarator" || node.type === "FunctionDeclaration") semantic.push(node);
+				if (node.type === "VariableDeclarator" || node.type === "FunctionDeclaration") {
+					semantic.push(node);
+					styleWrappers.visitDecl(node);
+				}
 				if (node.type === "TemplateLiteral") {
 					collectBlock(node);
 					visit(node, parents);
@@ -2683,130 +2213,8 @@ const scanBundle = (code: string, dict: Record<string, string>, ast = parseBundl
 		parents.pop();
 	};
 	walk(ast);
+	styleWrappers.promote(occurrences);
 	return { occurrences, totalLiterals, dictMatched, templateSites, blocks, semantic };
-};
-
-// ── decision ────────────────────────────────────────────────────────────────
-
-const DIRECT_ROLES: Record<string, true> = { propDisplay: true, styleCall: true, classDisplay: true, assignDisplay: true };
-const TRANSLATABLE_ROLES: Record<string, true> = {
-	...DIRECT_ROLES, arrayElem: true, other: true, groupKey: true, groupArrayElem: true,
-};
-/**
- * Roles that mark a string as an identity / protocol / logic token. A key
- * touching any of these is skipped wholesale: translating half of its
- * occurrences would split English and Chinese versions of the same value
- * across producers and consumers (group ordering, switch dispatch, enum
- * persistence, tool identity).
- */
-const BANNING_ROLES: Record<string, true> = {
-	logic: true, arrayTok: true, mutate: true, dataValue: true, objKey: true, schema: true,
-};
-
-interface KeyVerdict {
-	key: string;
-	zh: string;
-	reason: string;
-	translate: Occurrence[];
-	skipped: Occurrence[];
-}
-
-const decideAll = (occurrences: Map<string, Occurrence[]>, dict: Record<string, string>): KeyVerdict[] => {
-	const verdicts: KeyVerdict[] = [];
-	for (const [key, occs] of occurrences) {
-		const zh = dictGet(dict, key) ?? key;
-		// Hand-verified display strings that structurally look like data tokens
-		// (help headers, table headers) bypass the banning heuristics. Object
-		// keys still stay untouched: those occurrences are the community dict's
-		// own literal keys, and rewriting them would corrupt the table.
-		if (Object.hasOwn(STRUCTURAL_UI_STRINGS, key) && !FORBIDDEN_KEYS.has(key)) {
-			const translatable = occs.filter(o => o.role !== "objKey" && o.role !== "importSrc" && o.role !== "directive");
-			verdicts.push({ key, zh, reason: "structural-ui:allowlisted", translate: translatable, skipped: occs.filter(o => !translatable.includes(o)) });
-			continue;
-		}
-		// Hand-audited split: render-time copies are safe to translate, the
-		// remaining occurrences are identity keys and must stay English. Only
-		// the roles in SPLIT_SAFE_ROLES are rewritten, so a `{shell:{label:"Shell"}}`
-		// key or a `language:"Shell"` id is never touched.
-		if (Object.hasOwn(SPLIT_UI_STRINGS, key) && !FORBIDDEN_KEYS.has(key)) {
-			const translatable = occs.filter(o => SPLIT_SAFE_ROLES[o.role]);
-			if (translatable.length > 0) {
-				verdicts.push({
-					key, zh,
-					reason: "split-ui:allowlisted",
-					translate: translatable,
-					skipped: occs.filter(o => !translatable.includes(o)),
-				});
-				continue;
-			}
-		}
-		const ban = occs.find(o => BANNING_ROLES[o.role]);
-		if (ban) {
-			verdicts.push({ key, zh, reason: `banned:${ban.role}:${ban.via}`, translate: [], skipped: occs });
-			continue;
-		}
-		const phrase = /\s/.test(key);
-		// Risky-shaped keys (mustache {{}}, code fragments, embedded flags) may
-		// still translate when every occurrence is a direct display position —
-		// the guard moves from scan-time (per key) to decision-time (per role).
-		// A SQL statement reaching the dictionary would rewrite identifiers
-		// (`provider` → `提供商`) and break every query that uses it.
-		if (looksLikeSql(key)) {
-			verdicts.push({ key, zh, reason: "banned:sql", translate: [], skipped: occs });
-			continue;
-		}
-		const riskyText = RISKY_TEXT.test(key);
-		const lowerToken = !phrase && key === key.toLowerCase() && /^[a-z][a-z0-9]*$/.test(key);
-		if (lowerToken) {
-			// A lowercase word is normally an enum token or path segment. It is safe
-			// only when every occurrence is a rendered label (`{value:"auto",
-			// label:"Auto"}` display side, or a style-call argument), never a bare
-			// literal sitting in a data slot.
-			const isLabelOnly = occs.every(o => o.role === "propDisplay" || o.role === "classDisplay" || o.role === "styleCall");
-			if (!isLabelOnly) {
-				verdicts.push({ key, zh, reason: "banned:lowercase-token", translate: [], skipped: occs });
-				continue;
-			}
-			verdicts.push({ key, zh, reason: "lowercase-label", translate: occs, skipped: [] });
-			continue;
-		}
-		// `other` occurrences are call sites whose callee is minified or unknown.
-		// Only prose-shaped text is safe there: enum tokens, role tags, and path
-		// segments are all short and space-free, so requiring whitespace or a
-		// sentence-final punctuation keeps them out.
-		//
-		// `return "..."` is special: the value goes to the caller, and in this
-		// bundle every short return-string that reaches the UI is a status
-		// label (`return "Loop: off"` inside the autocomplete description).
-		// Accept prose-shaped returns from 5 chars so `Loop: off` style labels
-		// are not left behind; other call sites keep the stricter threshold.
-		const PROSE = /[\s]|[.!?…。！？]$/;
-		const proseish = PROSE.test(key);
-		const disallowed: Occurrence[] = [];
-		const accepted: Occurrence[] = [];
-		for (const o of occs) {
-			if (riskyText && !DIRECT_ROLES[o.role]) { disallowed.push(o); continue; }
-			if (DIRECT_ROLES[o.role] || o.role === "groupKey" || o.role === "groupArrayElem") { accepted.push(o); continue; }
-			if (o.role === "other" && proseish && (key.length >= 12 || o.via === "ReturnStatement")) { accepted.push(o); continue; }
-			// Panel/table headers (`head:"Usage"`, `head:"Hook"`) are single words,
-			// so they fail the prose test above and were reported as stray. A
-			// `head` property is by definition a rendered heading — accept it
-			// whenever the occurrence is the display-side of that property.
-			if (o.role === "propDisplay" && o.via === "prop:head") { accepted.push(o); continue; }
-			if (o.role === "arrayElem" && proseish) { accepted.push(o); continue; }
-			disallowed.push(o);
-		}
-		if (disallowed.length > 0) {
-			verdicts.push({
-				key, zh,
-				reason: `stray(${disallowed[0].role}:${disallowed[0].via})`,
-				translate: [], skipped: occs,
-			});
-			continue;
-		}
-		verdicts.push({ key, zh, reason: phrase ? "phrase" : "single-word:direct", translate: accepted, skipped: [] });
-	}
-	return verdicts;
 };
 
 // ── template blocks (multiline UI corpora like tips.txt) ────────────────────
@@ -2908,7 +2316,7 @@ const findOccurrences = (haystack: string, needle: string): number[] => {
 
 // ── minifier-proof anchors ──────────────────────────────────────────────────
 
-import { resolveAnchorSpellings } from "./tools/loose-anchor";
+import { compileLooseAnchor, indexProbes, resolveAnchorSpellings } from "./tools/loose-anchor";
 
 /** Resolve one anchor to concrete spans: exact match first, wildcard second. */
 const resolveAnchor = (
@@ -3447,7 +2855,7 @@ const planPath = (hash: string) => path.join(WORK, "plans", `${hash}.json.gz`);
 // A shipped plan is usable only for the exact original, rules and dictionary
 // that passed verification. Replaying it must reproduce the entire output.
 const planSignature = async (dict: Record<string, string>) => {
-	const sources = ["patch.ts", "tools/semantic-anchor.ts", "tools/patch-templates.ts", "tools/sql-guard.ts", "tools/loose-anchor.ts", "tools/anchor-worker.ts", "tools/audit.mjs"];
+	const sources = ["patch.ts", "tools/fast-ast.ts", "tools/classifier.ts", "tools/semantic-anchor.ts", "tools/patch-templates.ts", "tools/sql-guard.ts", "tools/loose-anchor.ts", "tools/anchor-worker.ts", "tools/audit.mjs"];
 	const hashes = await Promise.all(sources.map(async file => sha256(await Bun.file(path.join(WORK, file)).text())));
 	return sha256(JSON.stringify([hashes, dict]));
 };
@@ -3485,16 +2893,20 @@ const schedulePrune = async () => {
 };
 
 const prepareNative = async () => {
-	if (TARGET.kind !== "sidecar" || !TARGET.version || IS_WINDOWS) return;
+	if (TARGET.kind !== "sidecar" || !TARGET.version) return;
 	const binary = nativeBinaryPath(TARGET.version);
 	const stat = await fs.stat(binary).catch(() => null);
-	if (stat && stat.size > 1_000_000 && stat.mtimeMs > (await fs.stat(CLI_PATH)).mtimeMs && await looksLikeNativeBinary(binary)) return;
+	if (stat && stat.size > 1_000_000 && stat.mtimeMs > (await fs.stat(CLI_PATH)).mtimeMs && await looksLikeNativeBinary(binary)) {
+		await touchFastpathStamp(TARGET.version).catch(() => {});
+		return;
+	}
 	if (stat) await fs.rm(binary, { force: true });
+	await fs.rm(fastpathStampPath(TARGET.version), { force: true }).catch(() => {});
 	if (process.env.OMP_ZH_NO_NATIVE === "1") return;
 	const log = await fs.open(`${binary}.log`, "a");
 	try {
 		const child = spawn(process.execPath, [import.meta.path, "native-worker", TARGET.version], {
-			detached: true, stdio: ["ignore", log.fd, log.fd], env: { ...process.env, OMP_PKG: CLI_PATH },
+			detached: true, windowsHide: true, stdio: ["ignore", log.fd, log.fd], env: { ...process.env, OMP_PKG: CLI_PATH },
 		});
 		child.on("error", error => console.warn("后台编译启动失败", error));
 		child.unref();
@@ -3789,6 +3201,7 @@ const restore = async (): Promise<void> => {
 			await fs.rm(stale, { force: true });
 			console.log(`removed precompiled binary (it embedded the patched bundle): ${stale}`);
 		}
+		await fs.rm(fastpathStampPath(TARGET.version), { force: true }).catch(() => {});
 	}
 };
 
@@ -4068,7 +3481,7 @@ const doctor = async (): Promise<void> => {
 	const text = new TextDecoder().decode(bytes);
 	console.log(`  patched: ${text.includes(`var ${DICT_VAR}=`)}`);
 	try {
-		parse(text, { sourceType: "module", errorRecovery: true });
+		const parsed = parseSync("cli.js", text, { sourceType: "module", preserveParens: false }); if (parsed.errors.length) throw new Error(parsed.errors[0].message);
 		console.log("  parses: yes");
 	} catch (e) {
 		console.log(`  parses: NO — ${e instanceof Error ? e.message.slice(0, 120) : e}`);
@@ -4130,8 +3543,10 @@ const auditAnchors = async (): Promise<void> => {
 	}
 	console.log(`auditing ${target} (${(code.length / 1e6).toFixed(2)}MB)\n`);
 
-	const { occurrences } = scanBundle(code, dict);
+	const { occurrences, semantic: semanticNodes } = scanBundle(code, dict);
 	const verdicts = decideAll(occurrences, dict);
+	const anchorProbes = new Set(ANCHOR_PATCHES.flatMap(p => [p, ...(p.alts ?? [])]).map(sp => compileLooseAnchor(sp.find).probe));
+	const anchorPositions = indexProbes(code, anchorProbes);
 	const RESCUE_SAFE = (role: string): boolean =>
 		DIRECT_ROLES[role] === true || role === "arrayElem" || role === "other" ||
 		role === "groupKey" || role === "groupArrayElem";
@@ -4147,8 +3562,8 @@ const auditAnchors = async (): Promise<void> => {
 	const semanticSuperseded = new Set<string>();
 	for (const semantic of SEMANTIC_ANCHORS) {
 		const planned = semantic.kind === "sink"
-			? planSink(code, { methods: semantic.methods, param: semantic.param, wrap: FN_FRAG })
-			: planToneTable(code, { entries: semantic.entries }, FN_FRAG);
+			? planSink(code, { methods: semantic.methods, param: semantic.param, wrap: FN_FRAG }, semanticNodes)
+			: planToneTable(code, { entries: semantic.entries }, FN_FRAG, semanticNodes);
 		if (!planned.ok) {
 			broken++;
 			const row = `MISSING   ${semantic.name} (semantic)\n            ${planned.error}`;
@@ -4171,7 +3586,7 @@ const auditAnchors = async (): Promise<void> => {
 			console.log(`ok        ${patch.name} (superseded by semantic form)`);
 			continue;
 		}
-		const hits = resolveAnchor(code, patch);
+		const hits = resolveAnchorSpellings(code, [patch, ...(patch.alts ?? [])], patch.all, anchorPositions);
 		if (hits.length === 0) {
 			// Same rescue rules as planAnchors, but reported instead of thrown.
 			const keys = [patch, ...(patch.alts ?? [])]
@@ -4300,11 +3715,31 @@ else if (command === "setup") {
 	console.log("  TUI 若已在运行，需退出后重新打开才会加载新界面。");
 }
 else if (command === "native") {
-	if (TARGET.kind !== "sidecar" || !TARGET.version) {
-		console.error("native: 仅二进制安装（侧载）需要预编译，就地安装的 JS 产物已是最优路径");
+	const rest = process.argv.slice(3);
+	const flagVal = (name: string): string | undefined => {
+		const idx = rest.indexOf(name);
+		return idx !== -1 ? rest[idx + 1] : undefined;
+	};
+	const outfile = flagVal("--outfile");
+	const target = flagVal("--target");
+	let version = TARGET.version;
+	if (!version && outfile) {
+		const pkgPath = path.resolve(path.dirname(CLI_PATH), "..", "package.json");
+		try {
+			const pkg = JSON.parse(await Bun.file(pkgPath).text()) as { version?: string };
+			version = pkg.version;
+		} catch { /* ignore */ }
+	}
+	if (!outfile && (TARGET.kind !== "sidecar" || !version)) {
+		console.error("native: 仅二进制安装（侧载）需要预编译，就地安装的 JS 产物已是最优路径（或传入 --outfile <路径> 导出独立二进制）");
 		process.exit(1);
 	}
-	const built = await compileNative(CLI_PATH, TARGET.version);
+	const built = await compileNative(CLI_PATH, version ?? "0.0.0", undefined, {
+		target,
+		outfile,
+		noPgo: rest.includes("--no-pgo"),
+		noPrebuilt: rest.includes("--no-prebuilt"),
+	});
 	if (!built) process.exit(1);
 }
 else if (command === "verify") await verify();

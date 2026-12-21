@@ -22,13 +22,15 @@
 ~/.omp-zh/
 ├── install.sh / install.ps1     # 一键安装（clone/拉取 + 调用 omp-zh.sh|ps1）
 ├── omp-zh.sh / omp-zh.ps1       # 编排入口：apply / unwatch / restore / verify / test / status …
-├── patch.ts                     # 补丁器本体（解析、判定、改写、锚点、门禁）
+├── patch.ts                     # 补丁器本体（解析、改写、锚点、启动器、PGO 预编译、门禁）
 ├── dict.json                    # 主词典（社区译文基线，排序、2 空格缩进）
 ├── dict-extra.json              # 增量词典（版本适配新增条目，2 空格缩进、未排序）
-├── tools/                       # 补译、缺口扫描、审计、门禁、回归测试
+├── glossary.json                # 统一术语表、中文风格规范与 few-shot 示例（注入翻译 Prompt）
+├── plans/                       # 按原包 SHA-256 缓存的已验证补丁位置
+├── tools/                       # fast-ast、classifier、audit-quality、build-release、补译与门禁
 ├── analysis/                    # 上游产物的分析笔记
 ├── assets/                      # logo
-└── .github/workflows/           # self-test（门禁）、upstream-watch（上游版本探测）
+└── .github/workflows/           # self-test（门禁）、upstream-watch（探测）、release-binaries（全平台预编译）
 ```
 
 `bin/`（启动器）与 `runtime/`（侧载运行时，含上游闭源包）是本地产物，不入库。
@@ -49,7 +51,7 @@
 | `probe <key>` | 打印某个字符串在所有出现点的 AST 角色与判定结果 |
 | `anchors` | 全量锚点体检（按 find 在产物中的命中次数与唯一性） |
 | `migrate` | 把旧版本备份目录迁移到共享备份目录 |
-| `native` | 单独重建预编译二进制 |
+| `native` | 单独重建预编译二进制（支持 `--target` / `--outfile` / `--no-pgo` / `--no-prebuilt`） |
 | `setup` | 安装脚本和平台脚本 `apply` 的入口，执行汉化、值标签、回退及锚点断言，默认启用监听 |
 | `unwatch` | 移除用户级监听，保留当前汉化 |
 
@@ -65,21 +67,22 @@
    `__omp_i18n_f`，由运行时在拼装完成后逐片段查表。
 5. **注入运行时**：词典变量、查表函数、值标签映射函数插在产物开头；`OMP_ZH=0`
    时全部函数原样返回，即完全英文行为。
-6. **生成启动器**（仅 sidecar）：`bin/omp-zh` 在运行时询问 `omp --version` 选择
-   `runtime/<版本>/`，优先用预编译二进制，回退 bun 跑 JS。
-7. **预编译**：见[下方](#预编译字节码二进制)。
+6. **生成启动器**（仅 sidecar）：POSIX `bin/omp-zh` 顶部采用零 Fork 快路径（shell 内置 `stat` 校验原生二进制与 `.omp-zh-fastpath` 戳记后直接 `exec`）；版本变化或二进制缺失时才走慢路径探查 `omp --version` 并回退 Bun 运行 JS。Windows `omp-zh.cmd` 同样优先执行 `omp-zh-native.exe`。
+7. **预编译与发布复用**：见[下方](#预编译字节码二进制)。
 
 ## 补丁器的判定规则
 
+所有 AST 解析与角色判定已统一收敛至 [tools/fast-ast.ts](../tools/fast-ast.ts)（Rust 原生 `oxc-parser` 懒加载）与 [tools/classifier.ts](../tools/classifier.ts)，`patch.ts` 与 `tools/extract-gaps.ts` 共享同一份实现，杜绝两边漂移。
+
 | 角色 | 判定依据 | 是否翻译 |
 |---|---|---|
-| `propDisplay` | `label:` / `description:` / `title:` 等 display key 的属性值、getter 返回值、工具定义的 `label` | ✅ |
+| `propDisplay` | `label:` / `description:` / `title:` / `missingKeyMessage:` / `modeDescription:` / `acpDescription:` / `progressLabel:` / `aria:` / `detectedWhen:` / 带 `url` 的登录 `instructions:` 等 display key 属性值、getter 返回值、工具定义的 `label` | ✅ |
 | `classDisplay` | 类字段上的 display key | ✅ |
-| `styleCall` | 主题样式函数的参数（`fg` / `bold` / `showStatus`） | ✅ |
+| `styleCall` | 主题样式函数（`fg` / `bg` / `style` / `bold` / `showStatus`）、交互弹窗（`showHookConfirm` / `showHookInput` / `showHookEditor` / `showHookNotify`）、结构化识别的压缩着色包装器（`styleWrapperCollector`）及斜杠命令/报告 `[...].join("\n")` 数组（`isUiJoinArray`） | ✅ |
 | `assignDisplay` | 赋值给 display 命名的变量 | ✅ |
 | `groupKey` / `groupArrayElem` | 设置分组名（属性侧与数组侧同时翻译，保证 `indexOf` 两侧一致） | ✅ |
 | `schema:toolClass` | 工具类字段（进模型 prompt 的 `description` / `summary` / `parameters`） | ❌ |
-| `dataValue` / `logic` / `data:name` | 对象键、比较、`switch`、正则、枚举数组、持久化名 | ❌ |
+| `dataValue` / `logic` / `data:name` | 对象键、比较、`switch`、正则、枚举数组、持久化名、2 参数样式调用的第 0 参数 | ❌ |
 | `directive` / `importSrc` | `"use strict"`、import 源 | ❌ |
 
 两条硬规则：
@@ -90,11 +93,6 @@
 - **`Object.hasOwn` 查表**。`dict["__proto__"]` 会返回 `Object.prototype` 而非
   `undefined`，用 `!== undefined` 判断会让 13 个原型属性名骗过上游的防护代码。
   `FORBIDDEN_KEYS` 显式拒绝这些键，`verify` 也会断言它们没被包裹。
-
-改分类规则时必须**同步修改两处**：`patch.ts` 的 `classifyLiteral` 与
-`tools/extract-gaps.ts` 的 `classify`。后者刻意复制了一份（注释写明理由：
-扫描工具必须能在不触发 `patch.ts` 模块副作用的前提下运行）。两边不一致的后果是
-「补丁器能译，但缺口扫描看不见」——词典永远拿不到这个键。
 
 ## 锚点：为什么不能直接改文本
 
@@ -161,23 +159,21 @@ bun tools/translate.ts
 - 端点：`--endpoint` → `OMP_ZH_ENDPOINT` → `~/.omp/agent/models.yml` 的 `baseUrl` → 报错。
 - 模型：`--model` → `OMP_ZH_MODEL` → `models.yml` 第一个模型 id。
 
-质量门禁：占位符集合、数字形态、首尾空白必须与源文一致，不过关直接拒绝并入；
-术语锁（Compact / Vibe / Advisor / Prewalk / Goal / Loop / Todo / Skill / Session /
-Provider / Handoff / Context / Browser / Thinking / Subagent / Workspace / Worktree /
-Clipboard）只做软提示。
+质量门禁：由 [tools/audit-quality.ts](../tools/audit-quality.ts) 与 [glossary.json](../glossary.json) 统一驱动，校验占位符集合、数字形态、首尾空白、截断、标点规范与分场景术语锁；`auto-translate.ts` 默认使用 **40 词/批 × 8 并发**、持久化断点缓存 `.translate-cache.json`、`x-session-affinity` KV 缓存透传、截断自动二分拆分及针对告警/长句的智能 Pass 2 复审（可传 `--review-all` 或 `--no-review`）。
 
 底层工具：
 
 ```bash
-bun tools/extract-gaps.ts --json report-gaps.json   # 缺口清单（report-gaps.tsv 人读）
-bun tools/auto-translate.ts [--accept]              # 单批翻译，结果写 dict-candidates.json
+bun tools/extract-gaps.ts --json report-gaps.json   # 单次 Oxc 扫描 + 进程内 decideAll 过滤
+bun tools/auto-translate.ts [--accept]              # 并发补译，结果写 dict-candidates.json
+bun tools/audit-quality.ts [--fix-mechanical]       # 64ms 全量词典质量体检
 ```
 
 `OMP_PKG` 可指定目标，用于翻译**尚未安装**的版本。
 
 ## 门禁与测试
 
-`./omp-zh.sh test` 依次运行：
+`./omp-zh.sh test` **并行执行**以下 7 项只读门禁（总耗时约 6 秒）：
 
 | 步骤 | 检查内容 |
 |---|---|
@@ -201,15 +197,21 @@ bun tools/auto-translate.ts [--accept]              # 单批翻译，结果写 d
 
 `tools/watch.ts` 在 Linux 上注册 `omp-zh-watch.path` 和同名用户服务。登录或 `PathChanged` 触发时执行 `watch.ts --once`，`ExitType=cgroup` 让后台清理和编译进程完成后再结束服务。macOS、Windows 和缺少 systemd 的 Linux 桌面使用 `fs.watch`。自动任务设置 `OMP_ZH_WATCH=0` 调用 `patch.ts setup`，避免重复安装监听器。直接运行 `bun patch.ts apply` 只执行补丁流程。
 
-## 预编译字节码二进制
+## 预编译字节码二进制与全平台发布
 
-`apply` 在后台把 `runtime/<版本>/cli.js` 编译成 `omp-zh-native`（约 190 MB），
-启动从约 1.1 秒降到约 0.2 秒。三个硬性约束：
+`apply` 在后台把 `runtime/<版本>/cli.js` 编译成独立字节码二进制（`omp-zh-native` / `omp-zh-native.exe`，约 200 MB），默认启用两项冷启动优化：
+
+- `--no-compile-autoload-dotenv --no-compile-autoload-bunfig` 关闭运行期配置文件探测；
+- 两阶段 PGO 布局重排：先生成一阶段二进制并运行 `--version` / `--help` / `models --help` 写入 `BUN_BYTECODE_ORDER_OUT`，再带 `--bytecode-order` 二次打包，使启动热路径字节码页连续分布。
+
+三个硬性约束：
 
 1. `--bytecode` 必须配 `--format=esm`——默认 CJS 不支持产物中 162 处顶层 await，
    否则只报 `Failed to generate bytecode`。
 2. 编译的 cwd 必须在侧载目录内，否则 `@oh-my-pi/pi-natives/vcs` 子路径导出解析失败。
-3. 二进制必须比 `cli.js` 新（`-nt`）：`apply` 先删旧二进制，`restore` 一并删除。
+3. 二进制必须比 `cli.js` 新（`-nt`）：`apply` 先删旧二进制与 `.omp-zh-fastpath` 戳记，`restore` 一并删除。
+
+**全平台预编译发布**：推送 `omp-<版本>` 标签或手动触发 [.github/workflows/release-binaries.yml](../.github/workflows/release-binaries.yml) 会并行构建 `linux-x64`、`linux-arm64`、`darwin-arm64`、`darwin-x64`、`windows-x64` 五个目标，并通过 [tools/build-release.ts](../tools/build-release.ts) 校验所有平台 `patchedCliSha256` 一致后发布 `manifest-release.json` 与 `SHA256SUMS.txt`。本地 `compileNative()` 会先尝试免编译下载校验完全一致的预编译产物，未命中时自动回退本地 PGO 编译。
 
 后台编译失败时记录日志并回退 JS 路径，不让 `apply` 失败。需要 Bun ≥ 1.4.4；
 旧版本编出的二进制会报 `Bun runtime must be >= 1.4.4`，重跑 `bun patch.ts native` 即可。

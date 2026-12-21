@@ -1,4 +1,4 @@
-import { parse } from "@babel/parser";
+import { parseBabelCompat as parse } from "./fast-ast";
 const CLI = "/home/yebu/.bun/install/global/node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js";
 const code = await Bun.file(CLI).text();
 const ast = parse(code, { sourceType: "module", errorRecovery: true });

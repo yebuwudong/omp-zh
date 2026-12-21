@@ -10,7 +10,7 @@
  * 用法：bun tools/anchor-check.ts [cli.js 路径]
  */
 import * as fs from "node:fs";
-import { parse } from "@babel/parser";
+import { parseBabelCompat as parse } from "./fast-ast";
 import { matchLoose, resolveAnchorSpellings } from "./loose-anchor";
 
 interface Spelling { find: string; replace: string }

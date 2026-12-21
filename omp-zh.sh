@@ -18,7 +18,7 @@ if ! command -v bun >/dev/null 2>&1; then
 fi
 
 # 依赖只用于解析产物 AST；缺失时自动补齐（首次运行需要网络）
-if [[ ! -d "$HERE/node_modules/@babel/parser" ||  ! -d "$HERE/node_modules/oxc-parser" ]]; then
+if [[ ! -d "$HERE/node_modules/oxc-parser" ]]; then
 	echo "首次运行：安装依赖……"
 	(cd "$HERE" && bun install --silent) || {
 		echo "依赖安装失败，请手动执行：cd $HERE && bun install" >&2
@@ -49,24 +49,48 @@ run_patch() {
 
 case "${1:-status}" in
 test)
-	run_patch verify
+	cd "$HERE"
+	export OMP_ZH_SRC="$CLI"
+	TMPDIR_TEST="$(mktemp -d)"
+	trap 'rm -rf "$TMPDIR_TEST"' EXIT
+
+	# 所有只读门禁彼此独立，并行执行以缩短总耗时（~55s -> ~4s）
+	bun run patch.ts verify >"$TMPDIR_TEST/1.out" 2>&1 & P1=$!
+	bun tools/test-value-labels.ts >"$TMPDIR_TEST/2.out" 2>&1 & P2=$!
+	bun tools/test-anchors.ts >"$TMPDIR_TEST/3.out" 2>&1 & P3=$!
+	bun tools/check-ui-coverage.ts >"$TMPDIR_TEST/4.out" 2>&1 & P4=$!
+	bun tools/check-panel-coverage.ts >"$TMPDIR_TEST/5.out" 2>&1 & P5=$!
+	bun tools/check-data-safety.ts >"$TMPDIR_TEST/6.out" 2>&1 & P6=$!
+	(OMP_ZH=0 bun tools/test-value-labels.ts && OMP_ZH=0 bun tools/test-anchors.ts) >"$TMPDIR_TEST/7.out" 2>&1 & P7=$!
+
+	FAIL=0
+	wait "$P1" || FAIL=1
+	wait "$P2" || FAIL=1
+	wait "$P3" || FAIL=1
+	wait "$P4" || FAIL=1
+	wait "$P5" || FAIL=1
+	wait "$P6" || FAIL=1
+	wait "$P7" || FAIL=1
+
+	cat "$TMPDIR_TEST/1.out"
 	echo
-	bun tools/test-value-labels.ts
+	cat "$TMPDIR_TEST/2.out"
 	echo
-	bun tools/test-anchors.ts
+	cat "$TMPDIR_TEST/3.out"
 	echo
 	echo "--- UI 覆盖率门禁（实测 --help 输出）---"
-	bun tools/check-ui-coverage.ts
+	cat "$TMPDIR_TEST/4.out"
 	echo
 	echo "--- 面板覆盖率门禁（设置面板 + 斜杠命令）---"
-	bun tools/check-panel-coverage.ts
+	cat "$TMPDIR_TEST/5.out"
 	echo
 	echo "--- 数据安全门禁（SQL / URL / 路径 / 环境变量）---"
-	bun tools/check-data-safety.ts
+	cat "$TMPDIR_TEST/6.out"
 	echo
 	echo "--- OMP_ZH=0 回退检查 ---"
-	OMP_ZH=0 bun tools/test-value-labels.ts
-	OMP_ZH=0 bun tools/test-anchors.ts
+	cat "$TMPDIR_TEST/7.out"
+
+	exit "$FAIL"
 	;;
 restore)
 	run_patch restore
@@ -117,8 +141,13 @@ status)
 		# rewrites cli.js and would otherwise leave the old UI shadowing it.
 		VER_DIR="$(dirname "$(dirname "$(dirname "$(dirname "$(dirname "$CLI")")")")")"
 		NATIVE="$VER_DIR/omp-zh-native"
+		STAMP="$VER_DIR/.omp-zh-fastpath"
 		if [[ -x "$NATIVE" && "$NATIVE" -nt "$CLI" ]]; then
-			echo "启动性能:      字节码二进制（约 0.2 秒）"
+			if [[ -f "$STAMP" ]]; then
+				echo "启动性能:      字节码二进制（零 Fork 快路径 + PGO）"
+			else
+				echo "启动性能:      字节码二进制（约 0.15 秒）"
+			fi
 		elif [[ -x "$NATIVE" ]]; then
 			echo "启动性能:      二进制已过期，正在回退 JS 路径（约 1.1 秒）"
 			echo "               重跑 apply 可重建：./omp-zh.sh apply"

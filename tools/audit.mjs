@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { parseSync, Visitor, experimentalGetLazyVisitor } from "oxc-parser";
+import { getOxc } from "./fast-ast";
 
 // Avoid materializing every identifier when no helper has an identifier neighbour.
 // Decode Unicode escapes first so escaped names get the same AST check.
@@ -20,6 +20,7 @@ function mayHaveGluedNames(code, helpers) {
 }
 
 export function auditSource(code, helpers, lazy) {
+	const { parseSync, Visitor, experimentalGetLazyVisitor } = getOxc();
 	const [translate, block] = helpers;
 	const prologueEnd = code.indexOf("\n// @bun");
 	const calls = [];

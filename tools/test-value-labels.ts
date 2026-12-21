@@ -11,41 +11,14 @@
  *   OMP_ZH=0 bun tools/test-value-labels.ts # expect raw values (kill switch)
  */
 
-import * as path from "node:path";
-import * as os from "node:os";
-import { existsSync } from "node:fs";
+import { readPrologueFast, resolveCliFast } from "./fast-ast";
 
-/**
- * Resolve the patched bundle. A binary install patches a sidecar copy under
- * `~/.omp-zh/runtime/<version>/`, so the old `~/.bun/install/global` default
- * points at a file that never exists there. Try, in order:
- *   OMP_ZH_SRC           explicit bundle path
- *   OMP_PKG              package directory
- *   `patch.ts path`      whatever the patcher resolved (covers sidecar)
- *   ~/.bun/install/global fallback for plain bun-global installs
- */
-const resolveCli = (): string => {
-	if (process.env.OMP_ZH_SRC) return process.env.OMP_ZH_SRC;
-	const pkg = process.env.OMP_PKG;
-	if (pkg) return path.join(pkg, "dist", "cli.js");
-	const fromPatcher = Bun.spawnSync(["bun", path.join(import.meta.dir, "..", "patch.ts"), "path"], {
-		stdout: "pipe",
-		stderr: "ignore",
-	});
-	const resolved = fromPatcher.exitCode === 0 ? fromPatcher.stdout.toString().trim() : "";
-	if (resolved && existsSync(resolved)) return resolved;
-	return path.join(os.homedir(), ".bun/install/global/node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js");
-};
-const CLI = resolveCli();
-const code = await Bun.file(CLI).text();
-
-const start = code.indexOf("var __omp_i18n_on=");
-const end = code.indexOf("\n// @bun");
-if (start === -1 || end === -1 || end < start) {
+const CLI = resolveCliFast();
+const prologue = readPrologueFast(CLI);
+if (!prologue) {
 	console.error("FAIL: runtime prologue not found — bundle not patched?");
 	process.exit(1);
 }
-const prologue = code.slice(start, end);
 
 const load = new Function(`${prologue}; return { t: __omp_i18n_t, f: __omp_i18n_f, vlm: __omp_i18n_vlm, vr: __omp_i18n_vr, on: __omp_i18n_on };`) as () => {
 	t: (s: string) => string;

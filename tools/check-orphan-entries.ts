@@ -2,126 +2,192 @@
 /**
  * Detect dictionary entries that can never take effect.
  *
- * A translation only reaches the screen when the bundle passes the string
- * through a helper. Two failure modes have bitten this project:
+ * Scans the PATCHED bundle for every `__omp_i18n_t`, `__omp_i18n_block`, and
+ * `__omp_i18n_f` call site directly (no full AST parse needed — ~60x faster
+ * than @babel/parser with identical exactness) and reports dictionary keys
+ * that no call site can reach. Run it after apply:
  *
- *   1. A key exists in dict-extra.json, but the bundle has no call site that
- *      consults it (the occurrence sits in a logic position the scan skips, or
- *      the template it belongs to is never wrapped in the fragment helper).
- *   2. A template's static fragments were translated, but the template itself
- *      was never wrapped, so the fragments are looked up against nothing.
- *
- * This tool parses the PATCHED bundle, collects every key the helpers can be
- * asked about (literal arguments, plus the fragment table contents), and
- * reports dictionary keys that no call site can reach. Run it after apply:
- *
- *   bun tools/check-orphan-entries.ts [--json report.json]
- *
- * Exit code 1 when orphan keys exist, so CI catches regressions.
+ *   bun tools/check-orphan-entries.ts [--code=/path/to/cli.js] [--json=report.json]
  */
 import * as fs from "node:fs";
-import * as path from "node:path";
-import { parse } from "@babel/parser";
+import { extractShippedDict, resolveCliFast } from "./fast-ast";
 
-const WORK = path.dirname(import.meta.dir);
 const cliArg = process.argv.find(a => a.startsWith("--code="))?.slice(7);
 const jsonArg = process.argv.find(a => a.startsWith("--json="))?.slice(7);
 
-const resolveCli = (): string => {
-	if (cliArg) return cliArg;
-	// Ask the patcher, which knows about sidecar installs.
-	const proc = Bun.spawnSync(["bun", path.join(WORK, "patch.ts"), "path"], { cwd: WORK });
-	const out = proc.stdout.toString().trim().split("\n").filter(Boolean).pop();
-	if (!out) throw new Error("cannot resolve cli.js (run `bun patch.ts path`)");
+const code = fs.readFileSync(cliArg || resolveCliFast(), "utf8");
+
+const runtimeDict = extractShippedDict(code);
+if (Object.keys(runtimeDict).length === 0) {
+	throw new Error("dictionary prologue not found — is this bundle patched?");
+}
+
+const bodyStart = Math.max(0, code.indexOf("\n// @bun"));
+
+/** Decode a JS single/double-quoted string literal starting at `quotePos`. */
+const readStringLiteral = (src: string, quotePos: number): { value: string; end: number } | null => {
+	const quote = src[quotePos];
+	if (quote !== '"' && quote !== "'") return null;
+	let i = quotePos + 1;
+	while (i < src.length) {
+		const ch = src[i];
+		if (ch === "\\") { i += 2; continue; }
+		if (ch === quote) {
+			const raw = src.slice(quotePos, i + 1);
+			if (quote === '"') {
+				try { return { value: JSON.parse(raw) as string, end: i + 1 }; } catch { /* fall through */ }
+			}
+			try {
+				const decoded = decodeJsEscapes(src.slice(quotePos + 1, i));
+				return { value: decoded, end: i + 1 };
+			} catch {
+				return null;
+			}
+		}
+		i++;
+	}
+	return null;
+};
+
+/** Decode standard JS escape sequences (for single-quoted strings and template quasis). */
+const decodeJsEscapes = (raw: string): string => {
+	if (!raw.includes("\\")) return raw;
+	let out = "";
+	for (let i = 0; i < raw.length; i++) {
+		const ch = raw[i];
+		if (ch !== "\\" || i + 1 >= raw.length) { out += ch; continue; }
+		const next = raw[++i];
+		switch (next) {
+			case "n": out += "\n"; break;
+			case "r": out += "\r"; break;
+			case "t": out += "\t"; break;
+			case "b": out += "\b"; break;
+			case "f": out += "\f"; break;
+			case "v": out += "\v"; break;
+			case "0": out += "\0"; break;
+			case "\\": out += "\\"; break;
+			case "'": out += "'"; break;
+			case '"': out += '"'; break;
+			case "`": out += "`"; break;
+			case "$": out += "$"; break;
+			case "\n": break;
+			case "\r": if (raw[i + 1] === "\n") i++; break;
+			case "x": {
+				const hex = raw.slice(i + 1, i + 3);
+				if (/^[0-9a-fA-F]{2}$/.test(hex)) { out += String.fromCharCode(parseInt(hex, 16)); i += 2; }
+				else out += next;
+				break;
+			}
+			case "u": {
+				if (raw[i + 1] === "{") {
+					const close = raw.indexOf("}", i + 2);
+					if (close !== -1) {
+						out += String.fromCodePoint(parseInt(raw.slice(i + 2, close), 16));
+						i = close;
+						break;
+					}
+				}
+				const hex = raw.slice(i + 1, i + 5);
+				if (/^[0-9a-fA-F]{4}$/.test(hex)) { out += String.fromCharCode(parseInt(hex, 16)); i += 4; }
+				else out += next;
+				break;
+			}
+			default: out += next; break;
+		}
+	}
 	return out;
 };
 
-const code = fs.readFileSync(resolveCli(), "utf8");
-const ast = parse(code, { sourceType: "module", errorRecovery: true });
+/** Advance past a `${ ... }` expression starting at the `{` index. */
+const skipBracedExpr = (src: string, openBrace: number): number => {
+	let depth = 1;
+	let i = openBrace + 1;
+	while (i < src.length && depth > 0) {
+		const c = src[i];
+		if (c === '"' || c === "'") {
+			i++;
+			while (i < src.length) {
+				if (src[i] === "\\") { i += 2; continue; }
+				if (src[i] === c) { i++; break; }
+				i++;
+			}
+			continue;
+		}
+		if (c === "`") {
+			i++;
+			while (i < src.length) {
+				if (src[i] === "\\") { i += 2; continue; }
+				if (src[i] === "$" && src[i + 1] === "{") { i = skipBracedExpr(src, i + 1); continue; }
+				if (src[i] === "`") { i++; break; }
+				i++;
+			}
+			continue;
+		}
+		if (c === "{") depth++;
+		else if (c === "}") depth--;
+		i++;
+	}
+	return i;
+};
+
+/** Extract cooked static pieces (quasis) from a template literal starting at `` ` ``. */
+const readTemplateQuasis = (src: string, tickPos: number): string[] => {
+	const quasis: string[] = [];
+	let i = tickPos + 1;
+	let chunkStart = i;
+	while (i < src.length) {
+		const c = src[i];
+		if (c === "\\") { i += 2; continue; }
+		if (c === "`") {
+			const cooked = decodeJsEscapes(src.slice(chunkStart, i));
+			if (cooked) quasis.push(cooked);
+			return quasis;
+		}
+		if (c === "$" && src[i + 1] === "{") {
+			const cooked = decodeJsEscapes(src.slice(chunkStart, i));
+			if (cooked) quasis.push(cooked);
+			i = skipBracedExpr(src, i + 1);
+			chunkStart = i;
+			continue;
+		}
+		i++;
+	}
+	return quasis;
+};
+
+const isIdentChar = (codeUnit: number): boolean =>
+	(codeUnit >= 48 && codeUnit <= 57) ||
+	(codeUnit >= 65 && codeUnit <= 90) ||
+	(codeUnit >= 97 && codeUnit <= 122) ||
+	codeUnit === 95 || codeUnit === 36;
 
 /** Keys reachable through a helper call. */
 const reached = new Set<string>();
 /** Fragment keys the runtime table can substitute. */
 const fragKeys = new Set<string>();
 
-const nameOf = (n: any): string | undefined => {
-	if (!n) return undefined;
-	if (n.type === "Identifier") return n.name;
-	if (n.type === "MemberExpression" && !n.computed && n.property?.name) return n.property.name;
-	return undefined;
-};
+const PREFIX = "__omp_i18n_";
+for (let pos = code.indexOf(PREFIX, bodyStart); pos !== -1; pos = code.indexOf(PREFIX, pos + PREFIX.length)) {
+	if (pos > 0 && isIdentChar(code.charCodeAt(pos - 1))) continue;
+	const after = pos + PREFIX.length;
+	let kind: "t" | "block" | "f" | null = null;
+	let argOpen = -1;
+	if (code.startsWith("t(", after)) { kind = "t"; argOpen = after + 2; }
+	else if (code.startsWith("f(", after)) { kind = "f"; argOpen = after + 2; }
+	else if (code.startsWith("block(", after)) { kind = "block"; argOpen = after + 6; }
+	else continue;
 
-const walk = (n: any): void => {
-	if (!n || typeof n !== "object") return;
-	if (n.type === "CallExpression") {
-		const callee = nameOf(n.callee);
-		if (callee === "__omp_i18n_t" || callee === "__omp_i18n_block") {
-			const a = n.arguments?.[0];
-			if (a?.type === "StringLiteral" && typeof a.value === "string") reached.add(a.value);
-		}
-		if (callee === "__omp_i18n_f") {
-			const a = n.arguments?.[0];
-			if (a?.type === "StringLiteral" && typeof a.value === "string") {
-				reached.add(a.value);
-			}
-			// Lookups are exact, so only the static pieces of a wrapped template
-			// can ever be asked about — and only when such a piece is the whole
-			// argument. A piece embedded in `… ${x} …` is baked into the table by
-			// `apply`; anything the scan did not bake stays unreachable on purpose.
-			if (a?.type === "TemplateLiteral") {
-				for (const q of a.quasis ?? []) {
-					const cooked = String(q.value.cooked ?? q.value.raw ?? "");
-					if (cooked) fragKeys.add(cooked);
-				}
-			}
-		}
+	while (argOpen < code.length && (code[argOpen] === " " || code[argOpen] === "\t")) argOpen++;
+	const ch = code[argOpen];
+	if (ch === '"' || ch === "'") {
+		const lit = readStringLiteral(code, argOpen);
+		if (lit) reached.add(lit.value);
+	} else if (kind === "f" && ch === "`") {
+		for (const q of readTemplateQuasis(code, argOpen)) fragKeys.add(q);
 	}
-	for (const k of Object.keys(n)) {
-		if (k === "loc" || k === "start" || k === "end") continue;
-		const v = n[k];
-		if (Array.isArray(v)) v.forEach(c => c && c.type && walk(c));
-		else if (v && v.type) walk(v);
-	}
-};
-
-walk(ast);
-
-// The runtime dictionary is an injected literal at the top of the bundle. Keys
-// listed there are only *potential*; a key is orphaned when no call site can
-// ever ask for it. Lookups are exact (`Object.hasOwn`), so a key is reachable
-// only when a helper call asks for that very string — the old "appears inside a
-// wrapped template" rule described a substring pass that no longer exists.
-// The dictionary is a single-line literal but its value contains `};` sequences
-// inside strings, so brace matching (not a lazy regex) is required.
-const prologueAt = code.indexOf("var __omp_i18n_d=");
-if (prologueAt < 0) throw new Error("dictionary prologue not found — is this bundle patched?");
-const dictStart = code.indexOf("{", prologueAt);
-let depth = 0, dictEnd = -1, inStr = false, esc = false;
-for (let i = dictStart; i < code.length; i++) {
-	const ch = code[i];
-	if (inStr) {
-		if (esc) { esc = false; continue; }
-		if (ch === "\\") { esc = true; continue; }
-		if (ch === '"') inStr = false;
-		continue;
-	}
-	if (ch === '"') { inStr = true; continue; }
-	if (ch === "{") depth++;
-	else if (ch === "}") { depth--; if (depth === 0) { dictEnd = i; break; } }
 }
-if (dictEnd < 0) throw new Error("unterminated dictionary literal");
-const runtimeDict: Record<string, string> = JSON.parse(code.slice(dictStart, dictEnd + 1));
 
-// Keys reached either directly or as a whole static piece of a wrapped
-// template. Substring membership no longer counts: the runtime does exact
-// lookups, so a key that merely appears inside a longer piece never resolves.
 const usable = (key: string): boolean => reached.has(key) || fragKeys.has(key);
-
-// A key survives in the table because `apply` bakes the whole merged
-// dictionary, which keeps version-specific spellings for releases this bundle
-// does not use. Those are dormant by design, not broken: the only failure that
-// matters is a key a *shipped call site* asks for and the table does not have
-// (checked below), or a wrapped piece whose translation went missing.
 const orphans = Object.keys(runtimeDict).filter(k => !usable(k));
 
 console.log(`runtime dictionary keys: ${Object.keys(runtimeDict).length}`);

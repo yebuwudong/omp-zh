@@ -71,6 +71,12 @@ describe("launcher ownership", () => {
 		expect(await linkLaunchers("unused", "cli.js", "bun", [dir], true)).toEqual([]);
 		expect(await fs.readFile(dest, "utf8")).toBe("@echo custom launcher");
 	});
+	test("Windows shim prefers native executable when configured", () => {
+		const shim = windowsShim("C:/rt/cli.js", "C:/bun/bun.exe", "C:/rt/omp-zh-native.exe");
+		expect(shim).toContain('if exist "C:\\rt\\omp-zh-native.exe"');
+		expect(shim).toContain('"C:\\rt\\omp-zh-native.exe" %*');
+		expect(shim).toContain('"C:\\bun\\bun.exe" "C:\\rt\\cli.js" %*');
+	});
 	test.skipIf(process.platform !== "win32")("CMD forwards arguments and exit codes with spaces, percent signs and Unicode paths", async () => {
 		const dir = await tempDir();
 		const cli = path.join(dir, "entry.js");

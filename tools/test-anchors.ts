@@ -17,32 +17,15 @@
  *   OMP_ZH=0 bun tools/test-anchors.ts # expect raw English (kill switch)
  */
 
-import * as path from "node:path";
-import * as os from "node:os";
-import { existsSync } from "node:fs";
+import { readPrologueFast, resolveCliFast } from "./fast-ast";
 
-const resolveCli = (): string => {
-	if (process.env.OMP_ZH_SRC) return process.env.OMP_ZH_SRC;
-	const pkg = process.env.OMP_PKG;
-	if (pkg) return path.join(pkg, "dist", "cli.js");
-	const fromPatcher = Bun.spawnSync(["bun", path.join(import.meta.dir, "..", "patch.ts"), "path"], {
-		stdout: "pipe",
-		stderr: "ignore",
-	});
-	const resolved = fromPatcher.exitCode === 0 ? fromPatcher.stdout.toString().trim() : "";
-	if (resolved && existsSync(resolved)) return resolved;
-	return path.join(os.homedir(), ".bun/install/global/node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js");
-};
-
-const CLI = resolveCli();
-const code = await Bun.file(CLI).text();
-const start = code.indexOf("var __omp_i18n_on=");
-const end = code.indexOf("\n// @bun");
-if (start === -1 || end === -1 || end < start) {
+const CLI = resolveCliFast();
+const prologue = readPrologueFast(CLI);
+if (!prologue) {
 	console.error("FAIL: runtime prologue not found — bundle not patched?");
 	process.exit(1);
 }
-const helpers = new Function(`${code.slice(start, end)}; return { t: __omp_i18n_t, f: __omp_i18n_f };`)() as {
+const helpers = new Function(`${prologue}; return { t: __omp_i18n_t, f: __omp_i18n_f };`)() as {
 	t: (s: string) => string;
 	f: (s: string) => string;
 };

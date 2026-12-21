@@ -1,4 +1,4 @@
-import { parse } from "@babel/parser";
+import { parseBabelCompat as parse } from "./fast-ast";
 interface AstNode { type: string; start?: number | null; end?: number | null; [k: string]: unknown }
 const isAst = (v: unknown): v is AstNode => typeof v === "object" && v !== null && typeof (v as { type?: unknown }).type === "string";
 const CLI = "/home/yebu/.bun/install/global/node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js";

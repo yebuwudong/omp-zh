@@ -7,6 +7,46 @@
 
 ---
 
+## omp 19.8.6 — 2026-12-22（重大更新：翻译质量、覆盖率、冷启动与全平台预编译）
+
+> **建议所有现有用户重新执行一次安装命令或 `git pull && ./omp-zh.sh apply` 获取本次全面升级。**
+
+### 翻译覆盖率大幅提升（清除 19.8.6 及历史 AST 盲区）
+
+- **单源 AST 分类器补齐 6 类长期漏翻界面**：
+  - `[...].join("\n")` 界面帮助与报告数组（`isUiJoinArray`）：全面覆盖 `/mcp`（TUI + ACP）、`/ssh`、`/todo`、`/marketplace`、`/skills`、OAuth 授权横幅、Secrets / Rate-limit 报告与终端状态面板，同时严格排除代码/diff/提示词数组。
+  - 压缩 2 参数着色包装器自动识别（`styleWrapperCollector`）：按 AST 结构动态追踪 `Zo=(e,t)=>$e().fg(e,t)`、`kHo(e,t)` 等随版本改名的样式包装函数，不再遗漏 `Commands:`、`Templates:`、连接/授权状态提示。
+  - 交互确认与输入弹窗（`DIALOG_CALLS`）：放行 `showHookConfirm`、`showHookInput`、`showHookEditor`、`showHookNotify` 的标题与正文参数，补齐 33 处弹窗文案。
+  - 新增 19.x 专属 UI 字段与模板支持：`missingKeyMessage`、`modeDescription`、`acpDescription`、`progressLabel`、`aria`、`detectedWhen`、带 `url` 兄弟字段的登录 `instructions`、2 参数 `style()`/`fg()`/`bg()`，以及 `static examples = [...]` 中带插值的示例注释。
+  - `VALUE_LABELS` 扩充 15 个选项枚举标签；新增 `restore`/`preset` 示例与 `find` 条件锚点（`OMP_ZH=0` 安全）；`check-ui-coverage.ts` 补齐 `--flag` 说明列、`#` 示例注释与分段标题检测。
+- **词典增量**：补译并审校合入 **1,260 条**新词条（1,118 条 19.8.6 UI 缺口 + 142 条斜杠帮助/交互弹窗），合并词典达 **10,828 条**，补丁命中 `helper calls` 由 9,790 增至 **11,360**，`block calls` 59 → **88**，锚点 **100/100**。
+
+### 翻译质量体系与历史词典清理
+
+- 新增统一术语规范 [glossary.json](glossary.json)（约 75 个核心术语映射 + 16 组多角色 few-shot 示例，直接注入翻译 Prompt）。
+- 新增毫秒级词典质检器 [tools/audit-quality.ts](tools/audit-quality.ts)（64ms 扫描 10,800+ 条，检测恒等条目、重复键、截断译文、占位符/数字丢失、分场景术语漂移、首尾空白、中英文标点与括号混用、敬语/口吻不一致与英文残漏），并接入 `translate.ts` 自动门禁。
+- 历史词典深度清理：删除 **284 条**无效恒等词条与 **20 条**跨文件重复词条，机械规范化 **190 处**标点与用语，人工修正 **43 处**术语漂移与残漏（如统一 `提供方→提供商`、`worktree→工作树`、`并行子 agent→并行子代理`、`设定→设置`），总告警由 **588 降至 73**（余下均为有意保留项），数据安全门禁 **0 fatal**。
+
+### 冷启动与运行启动性能翻倍
+
+- **零 Fork 快路径启动器**：重构 POSIX `bin/omp-zh`，未升级时仅靠 shell 内置 `stat` 校验原生二进制与 `.omp-zh-fastpath` 戳记直接 `exec`，不再每次启动冷读 313 MB 官方 `omp --version` 与 100 MB `bun --version`；同步修复 `native_ok()` 漏认 macOS Mach-O 魔数导致回退慢速 JS 的问题。
+- **两阶段 PGO 字节码重排**：`compileNative()` 默认启用 `--no-compile-autoload-dotenv --no-compile-autoload-bunfig`，并经 `BUN_BYTECODE_ORDER_OUT` 采集启动热路径后用 `--bytecode-order` 重排字节码页，大幅减少冷启动磁盘缺页。
+- **真实 ext4 磁盘冷启动实测（arm64）**：`bin/omp-zh --help` 冷启动 **717 ms → 342 ms（2.1×）**、`models --help` 冷启动 **1331 ms → 572 ms（2.3×）**，均快于官方 313 MB 原生二进制（491 ms / 1113 ms）。
+
+### 全平台预编译发布支持
+
+- 新增 [.github/workflows/release-binaries.yml](.github/workflows/release-binaries.yml) 与 [tools/build-release.ts](tools/build-release.ts)，支持 `linux-x64`、`linux-arm64`、`darwin-arm64`、`darwin-x64`、`windows-x64` 五大平台预编译构建与 `manifest-release.json` / `SHA256SUMS.txt` 自动发布。
+- `patch.ts` 放开 Windows 原生预编译支持（`omp-zh-native.exe`，`omp-zh.cmd` 优先调用并自动回退 Bun），并新增 `fetchPrebuiltNative()` 在 `patchedCliSha256` 与二进制 SHA-256 严格一致时免编译自动复用。
+
+### 工具链与补翻译流水线全面提速
+
+- 全仓库彻底移除 `@babel/parser` 运行期依赖，统一迁移至共享 Rust 原生解析模块 [tools/fast-ast.ts](tools/fast-ast.ts)（`oxc-parser` 懒加载 + 零分配遍历 + 分块读 prologue）与单一事实来源分类器 [tools/classifier.ts](tools/classifier.ts)（含全部 59 个 `tools/*.ts` 脚本）。
+- 工具实测提速：`check-orphan-entries.ts` **25.7×**（3.45s → 0.13s）、`test-value-labels.ts` **13.3×**（0.48s → 0.036s）、`test-anchors.ts` **11.8×**（0.40s → 0.034s）、`check-ui-coverage.ts` **10.5×**（41.4s → 3.9s，12 并发）、`./omp-zh.sh test` 全套门禁并行 **~9×**（~55s → ~6s）、`patch.ts anchors` **7.2×**（25.1s → 3.5s）、`extract-gaps.ts` 进程内完成 `decideAll` 免去二次解析（8.9s → 3.1s）、`regressions.test.ts` 中 `doctor` 单测从超时降至 **64 ms**。
+- 重构 [tools/auto-translate.ts](tools/auto-translate.ts)：修复 `models.yml` 解析与 `x-session-affinity` KV 缓存透传，默认 **40 词/批 × 8 并发** + 持久化断点缓存 `.translate-cache.json` + 429/5xx 退避重试 + 截断/漏翻自动二分拆分 + 仅对告警/长句做智能 Pass 2 复审。
+- 新增 `omp 19.8.6` 补丁位置缓存 `plans/19d9ce32c288….json.gz`。
+
+---
+
 ## omp 19.6.1 — 2026-12-14
 
 - 新用户和旧版补丁用户只需执行一次[最新安装命令](README.md#安装)，以后升级 omp 时自动静默汉化。

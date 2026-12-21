@@ -64,14 +64,13 @@ $env:OMP_PKG = 'C:\path\to\dist\cli.js'      # 直接指定产物
 
 | 项目 | Linux / macOS | Windows |
 |---|---|---|
-| 启动器 | `bin/omp-zh`（sh） | `bin/omp-zh.cmd`（批处理） |
+| 启动器 | `bin/omp-zh`（零 Fork 快路径 sh） | `bin/omp-zh.cmd`（优先 `omp-zh-native.exe`，回退 Bun） |
 | 放到 PATH | 软链 `~/.local/bin`（不覆盖已有） | 复制到 `%APPDATA%\npm` |
-| 预编译字节码二进制 | 默认启用（约 0.2 秒） | **跳过**，启动约 0.9 秒 |
+| 预编译字节码二进制 | 默认启用（支持自动复用官方 Release 或本地 PGO 编译） | **已启用**（支持自动复用 `omp-zh-windows-x64.exe` 或本地编译；可设 `OMP_ZH_NO_NATIVE=1` 跳过） |
 | 权限位 | `chmod +x` | 不适用（改 `.cmd` 内容） |
 | 一键安装 | `install.sh`（sh） | `install.ps1`（PowerShell） |
 
-Windows 跳过预编译是刻意的：`.cmd` 直接让 bun 跑 JS，比给 `.exe` 打字节码更稳定。
-需要更强启动性能时，可在 WSL 或 Git Bash 下按 Linux 路线安装（与 Linux 完全一致）。
+Windows 端现已同步支持预编译 `omp-zh-native.exe`：若远端 Release 有字节一致的 `omp-zh-windows-x64.exe` 将直接下载校验复用，否则在后台本地编译；编译期间或设 `OMP_ZH_NO_NATIVE=1` 时，`omp-zh.cmd` 自动回退 Bun 直接运行 JS。
 
 批处理里 sh 分支用 POSIX 正斜杠、bun 分支用反斜杠——这是 `.cmd` 解析器的要求，
 手工改启动器时务必保留。

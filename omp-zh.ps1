@@ -1,4 +1,4 @@
-# omp 汉化 —— Windows 一键操作入口
+﻿# omp 汉化 —— Windows 一键操作入口
 #
 #   .\omp-zh.ps1 apply     首次执行一次，汉化并启用更新监听
 #   ./omp-zh.ps1 unwatch  停止监听，保留汉化
@@ -25,7 +25,7 @@ if (-not $Bun) {
 }
 
 # 依赖只用于解析产物 AST；缺失时自动补齐（首次运行需要网络）
-if (-not (Test-Path (Join-Path $Here "node_modules\@babel\parser")) -or -not (Test-Path (Join-Path $Here "node_modules\oxc-parser"))) {
+if (-not (Test-Path (Join-Path $Here "node_modules\oxc-parser"))) {
     Write-Host "首次运行：安装依赖……"
     Push-Location $Here
     bun install

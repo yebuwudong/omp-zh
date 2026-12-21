@@ -1,4 +1,4 @@
-# omp 汉化 —— Windows 一行命令入口（始终拉取最新补丁）
+﻿# omp 汉化 —— Windows 一行命令入口（始终拉取最新补丁）
 #
 #   irm https://raw.githubusercontent.com/yebuwudong/omp-zh/main/install.ps1 | iex
 #
@@ -72,7 +72,7 @@ Set-Location $Dir
 if (-not (Test-Path ".\patch.ts")) { Die "$Dir 里没有 patch.ts，仓库内容异常" }
 
 # ── 依赖 ───────────────────────────────────────────────────────────────────
-if (-not (Test-Path ".\node_modules\@babel\parser") -or -not (Test-Path ".\node_modules\oxc-parser")) {
+if (-not (Test-Path ".\node_modules\oxc-parser")) {
     Write-Host "安装依赖……"
     bun install
     if ($LASTEXITCODE -ne 0) { Die "依赖安装失败：cd $Dir && bun install" }

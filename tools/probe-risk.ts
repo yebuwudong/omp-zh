@@ -1,4 +1,4 @@
-import { parse } from "@babel/parser";
+import { parseBabelCompat as parse } from "./fast-ast";
 type Json = unknown;
 interface AstNode { type: string; start?: number|null; end?: number|null; [k: string]: unknown }
 const isNode = (v: Json): v is AstNode => typeof v === "object" && v !== null && typeof (v as {type?:unknown}).type === "string";

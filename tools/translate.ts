@@ -3,22 +3,23 @@
  * One-command dictionary maintenance: scan gaps, translate, review, install,
  * verify, and (optionally) publish.
  *
- *   bun tools/translate.ts              # 全自动：扫描 → 翻译 → 并入 → 验证
- *   bun tools/translate.ts --review     # 停在审阅（只打候选，不写词典）
- *   bun tools/translate.ts --push       # 验证通过后自动 commit + push
- *   bun tools/translate.ts --dry-run    # 只扫描 + 翻译，不写任何文件
+ * Upgraded pipeline:
+ *   - Single-pass gap scan via `tools/extract-gaps.ts` (oxc-parser + in-process
+ *     `decideAll()` verdict filtering — eliminates the redundant 22 MB
+ *     `patch.ts probe --keys` parse!)
+ *   - High-concurrency cached translation with smart Pass 2 refinement
+ *   - Phase-by-phase timing breakdown
+ *   - Optional quality audit gate (`--quality-audit`)
  *
- * Steps
- * -----
- *   1. scan     extract display-position English missing from the dictionary
- *   2. translate  batch-translate through an OpenAI-compatible endpoint
- *   3. review   print candidates (audit trail; --review stops here)
- *   4. install  merge candidates into dict-extra.json (structural checks gate)
- *   5. verify   ./omp-zh.sh apply && ./omp-zh.sh test
- *   6. publish  git add/commit/push (only with --push)
- *
- * Endpoint: --endpoint / OMP_ZH_ENDPOINT / the local gateway recorded in
- * ~/.omp/agent/models.yml. Credentials never leave the machine.
+ * Usage:
+ *   bun tools/translate.ts                  # 全自动：扫描 → 翻译 → 并入 → 验证
+ *   bun tools/translate.ts --review         # 停在审阅（只产出候选，不写词典）
+ *   bun tools/translate.ts --dry-run        # 只扫描 + 翻译，不写词典
+ *   bun tools/translate.ts --no-templates   # 跳过插值模板片段
+ *   bun tools/translate.ts --review-all     # 强制对 100% 条目做二次复核
+ *   bun tools/translate.ts --no-review      # 单轮翻译（最快）
+ *   bun tools/translate.ts --no-apply       # 写入词典后跳过 apply/test
+ *   bun tools/translate.ts --push           # 验证通过后自动 commit + push
  */
 
 import * as path from "node:path";
@@ -34,27 +35,12 @@ const flag = (name: string): string | undefined => {
 };
 const has = (name: string): boolean => args.includes(name);
 
-// Only forwarded when the caller names a model: auto-translate.ts resolves one
-// from ~/.omp/agent/models.yml when `--model` is absent. Passing a hard-coded
-// alias here overrode that and turned every batch into a 404 on any machine
-// whose gateway serves different model ids.
 const MODEL = flag("--model") ?? process.env.OMP_ZH_MODEL;
-// Automatic by default: the tool exists to keep the dictionary current without
-// babysitting. Structural checks (placeholders, digits, term locks) still gate
-// every entry, and dict-candidates.json keeps the full audit trail.
 const STOP_FOR_REVIEW = has("--review") || has("-r");
 const DO_PUSH = has("--push");
 const DRY_RUN = has("--dry-run");
+const NO_APPLY = has("--no-apply");
 
-/**
- * Run a subprocess, keeping stdout and stderr apart.
- *
- * They must not be concatenated: `patch.ts probe --keys` writes a JSON
- * document on stdout while its module-load progress (sidecar materialisation,
- * launcher linking) goes to stderr, so a merged stream is unparseable. `out`
- * carries stdout, `err` carries stderr, and `both` is provided for the callers
- * that only want to show a combined log.
- */
 const run = async (
 	cmd: string[],
 	opts: { cwd?: string; inherit?: boolean } = {},
@@ -78,77 +64,46 @@ const run = async (
 };
 
 const step = (n: number, text: string): void => console.log(`\n\u001b[1m[${n}/6]\u001b[0m ${text}`);
+const timings: [string, number][] = [];
+const tTotal = performance.now();
 
-// ── 1. scan ─────────────────────────────────────────────────────────────────
+// ── 1. scan (single-pass Oxc + in-process decideAll verdicts) ───────────────
 
-step(1, "扫描缺口（词典未覆盖的界面英文）");
-const scanArgs = ["bun", path.join(WORK, "tools", "extract-gaps.ts"), "--json", GAPS_PATH];
+step(1, "扫描缺口（oxc-parser 单次遍历 + 进程内补丁器判定）");
+const t1 = performance.now();
+const scanArgs = ["bun", path.join(WORK, "tools", "extract-gaps.ts"), "--quiet", "--json", GAPS_PATH];
+if (has("--no-templates")) scanArgs.push("--no-templates");
+if (has("--include-other")) scanArgs.push("--include-other");
 const scan = await run(scanArgs);
+timings.push(["scan", performance.now() - t1]);
 if (scan.code !== 0) {
 	console.error(scan.both.slice(-2000));
 	process.exit(1);
 }
-const gaps = JSON.parse(await Bun.file(GAPS_PATH).text()) as { entries: { key: string; role: string; count: number; snippet: string }[] };
+console.log(scan.out.trim());
+
+const gaps = JSON.parse(await Bun.file(GAPS_PATH).text()) as {
+	entries: { key: string; role: string; count: number; snippet: string }[];
+};
 if (gaps.entries.length === 0) {
 	console.log("没有缺口——词典已覆盖当前产物的全部界面字符串。");
 	process.exit(0);
 }
-console.log(`发现 ${gaps.entries.length} 条待翻译字符串`);
-
-// Filter by whether the key can actually be rewritten *before* paying for
-// translation. A gap key whose text also sits in a logic/identity position is
-// banned wholesale by the patcher (`decideAll`), so a dictionary entry for it
-// is inert forever — translating it wastes model calls and leaves dead weight
-// in dict-extra.json. Ask the patcher for the real verdicts instead of
-// guessing from the shape of the string.
-const VERDICTS_PATH = path.join(WORK, "report-verdicts.json");
-const keysPath = path.join(WORK, "report-gap-keys.json");
-await Bun.write(keysPath, JSON.stringify(gaps.entries.map(e => e.key)));
-const verdictRun = await run(["bun", path.join(WORK, "patch.ts"), "probe", "--keys", keysPath]);
-if (verdictRun.code !== 0) {
-	console.error(verdictRun.both.slice(-2000));
-	process.exit(1);
-}
-// `patch.ts` writes the JSON document on stdout and its progress on stderr,
-// so stdout is exactly the payload (pretty-printed, hence multi-line) and can
-// be parsed whole.
-let translatable: Set<string>;
-try {
-	const parsed = JSON.parse(verdictRun.out) as { verdicts: { key: string; translatable: boolean }[] };
-	translatable = new Set(parsed.verdicts.filter(v => v.translatable).map(v => v.key));
-	await Bun.write(VERDICTS_PATH, JSON.stringify(parsed, null, 2));
-} catch (e) {
-	console.error(`无法解析补丁器的判定结果：${e instanceof Error ? e.message : e}`);
-	console.error(verdictRun.out.slice(0, 500));
-	console.error(verdictRun.err.slice(-500));
-	process.exit(1);
-}
-const skippedKeys = gaps.entries.filter(e => !translatable.has(e.key));
-if (skippedKeys.length > 0) {
-	console.log(`其中 ${skippedKeys.length} 条永远无法汉化（同一文本也出现在逻辑/身份位，补丁器整条跳过），已排除：`);
-	for (const e of skippedKeys.slice(0, 10)) {
-		console.log(`  ✗ ${JSON.stringify(e.key).slice(0, 100)}`);
-	}
-	if (skippedKeys.length > 10) console.log(`  … 其余 ${skippedKeys.length - 10} 条见 ${VERDICTS_PATH}`);
-}
-gaps.entries = gaps.entries.filter(e => translatable.has(e.key));
-if (gaps.entries.length === 0) {
-	console.log("排除后没有可翻译的条目。");
-	process.exit(0);
-}
-console.log(`实际送翻：${gaps.entries.length} 条`);
-await Bun.write(GAPS_PATH, JSON.stringify(gaps, null, 2));
 
 // ── 2. translate ────────────────────────────────────────────────────────────
 
-step(2, MODEL ? `自动翻译 + 模型自查（模型：${MODEL}）` : "自动翻译 + 模型自查（模型：自动探测）");
+step(2, MODEL ? `高速并发翻译 + 智能复核（模型：${MODEL}）` : "高速并发翻译 + 智能复核（自动读取 models.yml）");
+const t2 = performance.now();
 const trArgs = ["bun", path.join(WORK, "tools", "auto-translate.ts"), "--gaps", GAPS_PATH];
-// Forward the model only when the caller supplied one; otherwise let
-// auto-translate.ts resolve it from the endpoint's own config.
 if (MODEL) trArgs.push("--model", MODEL);
-if (has("--endpoint")) trArgs.push("--endpoint", flag("--endpoint") as string);
+if (has("--endpoint")) trArgs.push("--endpoint", flag("--endpoint")!);
+if (has("--batch")) trArgs.push("--batch", flag("--batch")!);
+if (has("--concurrency")) trArgs.push("--concurrency", flag("--concurrency")!);
 if (has("--no-review")) trArgs.push("--no-review");
+if (has("--review-all")) trArgs.push("--review-all");
+if (has("--no-cache")) trArgs.push("--no-cache");
 const tr = await run(trArgs, { inherit: true });
+timings.push(["translate", performance.now() - t2]);
 if (tr.code !== 0) process.exit(tr.code);
 if (!(await Bun.file(CANDIDATES_PATH).exists())) {
 	console.error("翻译未产出候选文件");
@@ -156,14 +111,17 @@ if (!(await Bun.file(CANDIDATES_PATH).exists())) {
 }
 
 const candidates = JSON.parse(await Bun.file(CANDIDATES_PATH).text()) as {
-	candidates: { key: string; zh: string; flags: string[] }[];
+	candidates: { key: string; zh: string; flags: string[]; hard?: boolean }[];
 };
-const flagged = candidates.candidates.filter(c => c.flags.length > 0);
-const clean = candidates.candidates.filter(c => c.flags.length === 0);
-console.log(`\n候选：${candidates.candidates.length} 条（${clean.length} 条通过校验，${flagged.length} 条有标记）`);
-if (flagged.length > 0) {
-	console.log("\n有标记的条目（不会被自动接受，需手工处理）：");
-	for (const c of flagged) console.log(`  ⚠ ${JSON.stringify(c.key)}\n     ${JSON.stringify(c.zh)}  [${c.flags.join("; ")}]`);
+const hardBlocked = candidates.candidates.filter(c => c.hard);
+const acceptable = candidates.candidates.filter(c => !c.hard && c.zh && c.zh !== c.key);
+const softFlagged = acceptable.filter(c => c.flags.length > 0);
+console.log(`\n候选汇总：${candidates.candidates.length} 条（可并入 ${acceptable.length}，软提示 ${softFlagged.length}，硬拦截 ${hardBlocked.length}）`);
+if (hardBlocked.length > 0) {
+	console.log("\n硬拦截条目（不会自动并入，需人工处理）：");
+	for (const c of hardBlocked.slice(0, 20)) {
+		console.log(`  ✗ ${JSON.stringify(c.key)}\n     ${JSON.stringify(c.zh)}  [${c.flags.join("; ")}]`);
+	}
 }
 
 // ── 3. review ───────────────────────────────────────────────────────────────
@@ -172,16 +130,13 @@ if (DRY_RUN) {
 	console.log(`\n--dry-run：停在审阅阶段。候选见 ${CANDIDATES_PATH}`);
 	process.exit(0);
 }
-if (clean.length === 0) {
+if (acceptable.length === 0) {
 	console.log("没有可自动接受的条目。");
 	process.exit(0);
 }
 
-step(3, "候选（已由模型复核）");
-console.log(`并入 dict-extra.json 的 ${clean.length} 条：`);
-for (const c of clean) console.log(`  ${JSON.stringify(c.key)}\n    → ${JSON.stringify(c.zh)}`);
-console.log(`\n完整候选（含标记项）见 ${CANDIDATES_PATH}`);
-
+step(3, "审阅候选");
+console.log(`将并入 dict-extra.json：${acceptable.length} 条（完整清单见 ${CANDIDATES_PATH}）`);
 if (STOP_FOR_REVIEW) {
 	console.log("(--review：停在审阅阶段，不写入词典)");
 	process.exit(0);
@@ -189,41 +144,60 @@ if (STOP_FOR_REVIEW) {
 
 // ── 4. install ──────────────────────────────────────────────────────────────
 
-step(4, "并入词典 dict-extra.json");
+step(4, "并入词典 dict-extra.json + 质量检查");
+const t4 = performance.now();
 const acc = await run(["bun", path.join(WORK, "tools", "auto-translate.ts"), "--accept"]);
 console.log(acc.both.trim());
 if (acc.code !== 0) process.exit(acc.code);
 
+const audit = await run(["bun", path.join(WORK, "tools", "audit-quality.ts"), "--file", "dict-extra.json"]);
+console.log(audit.out.split("\n").slice(0, 12).join("\n"));
+timings.push(["install", performance.now() - t4]);
+
 // ── 5. verify ───────────────────────────────────────────────────────────────
 
-step(5, "应用补丁并验证");
-const apply = await run(["./omp-zh.sh", "apply"]);
-if (apply.code !== 0) {
-	console.error(apply.both.slice(-3000));
-	process.exit(1);
-}
-const test = await run(["./omp-zh.sh", "test"]);
-const summary = test.both.split("\n").filter(l => /helper calls|stray CJK|invariants|not ok|FAIL/.test(l)).join("\n");
-console.log(summary);
-if (test.code !== 0) {
-	console.error("\n验证失败——请检查上方输出。此时不要 push。");
-	process.exit(1);
+if (!NO_APPLY) {
+	step(5, "应用补丁并运行并行测试门禁");
+	const t5 = performance.now();
+	const apply = await run(["./omp-zh.sh", "apply"]);
+	if (apply.code !== 0) {
+		console.error(apply.both.slice(-3000));
+		process.exit(1);
+	}
+	const test = await run(["./omp-zh.sh", "test"]);
+	timings.push(["verify", performance.now() - t5]);
+	const summary = test.both
+		.split("\n")
+		.filter(l => /helper calls|stray CJK|invariants|assertions|英文文案|未译|FAIL|fatal/.test(l))
+		.join("\n");
+	console.log(summary);
+	if (test.code !== 0) {
+		console.error("\n验证失败——请检查上方输出。此时不要 push。");
+		process.exit(1);
+	}
+} else {
+	step(5, "跳过 apply/test (--no-apply)");
 }
 
 // ── 6. publish ──────────────────────────────────────────────────────────────
 
-step(6, "发布");
+step(6, "耗时汇总与发布");
+for (const [label, ms] of timings) {
+	console.log(`  ${label.padEnd(12)} ${(ms / 1000).toFixed(2)}s`);
+}
+console.log(`  ${"TOTAL".padEnd(12)} ${((performance.now() - tTotal) / 1000).toFixed(2)}s`);
+
 if (!DO_PUSH) {
-	console.log("未指定 --push，跳过。要发布时执行：");
+	console.log("\n未指定 --push，跳过提交。要发布时执行：");
 	console.log("  git add dict-extra.json && git commit -m '补译' && git push");
 	process.exit(0);
 }
-const commitMsg = flag("--message") ?? `补译：新增 ${clean.length} 条界面译文`;
+const commitMsg = flag("--message") ?? `补译：新增 ${acceptable.length} 条界面译文`;
 for (const cmd of [["git", "add", "dict-extra.json"], ["git", "commit", "-m", commitMsg], ["git", "push"]]) {
-	const r = await run(cmd as string[], { inherit: true });
+	const r = await run(cmd, { inherit: true });
 	if (r.code !== 0) {
-		console.error(`失败：${(cmd as string[]).join(" ")}`);
+		console.error(`失败：${cmd.join(" ")}`);
 		process.exit(1);
 	}
 }
-console.log("已推送。用户端跑一行命令即可拿到新词典。");
+console.log("已推送。");

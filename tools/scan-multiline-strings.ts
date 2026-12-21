@@ -10,7 +10,7 @@
  *
  *   bun tools/scan-multiline-strings.ts [cli.js 路径]
  */
-import { parse } from "@babel/parser";
+import { parseBabelCompat as parse } from "./fast-ast";
 import * as fs from "node:fs";
 import * as path from "node:path";
 

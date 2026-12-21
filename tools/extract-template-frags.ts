@@ -11,7 +11,7 @@
  *   bun tools/extract-template-frags.ts
  */
 
-import { parse } from "@babel/parser";
+import { parseBabelCompat as parse } from "./fast-ast";
 import * as path from "node:path";
 
 interface AstNode {

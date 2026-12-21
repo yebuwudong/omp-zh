@@ -2,7 +2,7 @@
  * Audit pass 2 — classify every dict-matched literal in a bundle and
  * produce translate / ban lists with per-key evidence for manual review.
  */
-import { parse } from "@babel/parser";
+import { parseBabelCompat as parse } from "./fast-ast";
 
 interface AstNode {
 	type: string;

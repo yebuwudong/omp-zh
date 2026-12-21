@@ -13,7 +13,7 @@ gaps-*.json
 frags-*.json
 translated-*.json
 curated-*.json
-glossary.json
+.translate-cache.json
 
 node_modules/
 

@@ -1,4 +1,4 @@
-import { parse } from "@babel/parser";
+import { parseBabelCompat as parse } from "./fast-ast";
 import * as fs from "node:fs";
 const paths: Record<string,string> = {
   '18.2.1': '/home/yebu/omp-zh/backup/cli.js.orig-pristine',
