@@ -71,12 +71,12 @@ jobs:
             addon_pkg: "@oh-my-pi/pi-natives-linux-arm64"
             cross_target: ""
           - slug: darwin-arm64
-            os: macos-14
+            os: macos-latest
             bin: omp-zh-darwin-arm64
             addon_pkg: "@oh-my-pi/pi-natives-darwin-arm64"
             cross_target: ""
           - slug: darwin-x64
-            os: macos-14
+            os: macos-latest
             bin: omp-zh-darwin-x64
             addon_pkg: "@oh-my-pi/pi-natives-darwin-x64"
             cross_target: "bun-darwin-x64"
@@ -135,20 +135,48 @@ jobs:
       - name: 实机冒烟测试（原生目标）
         if: matrix.cross_target == ''
         shell: bash
+        env:
+          SMOKE_BIN: ./dist-release/${{ matrix.bin }}
+          SMOKE_VER: ${{ needs.resolve.outputs.version }}
         run: |
-          BIN="./dist-release/${{ matrix.bin }}"
-          "$BIN" --version | grep -F "${{ needs.resolve.outputs.version }}"
-          "$BIN" --help | grep -q "用法"
-          OMP_ZH=0 "$BIN" --help | grep -q "Usage"
+          bun -e '
+            const bin = process.env.SMOKE_BIN!;
+            const ver = process.env.SMOKE_VER!;
+            const run = (args: string[], extraEnv: Record<string, string> = {}) => {
+              const p = Bun.spawnSync([bin, ...args], {
+                env: { ...process.env, ...extraEnv },
+                stdout: "pipe",
+                stderr: "pipe",
+              });
+              const out = p.stdout.toString();
+              if (p.exitCode !== 0) {
+                console.error("Command failed:", args, p.exitCode, p.stderr.toString());
+                process.exit(1);
+              }
+              return out;
+            };
+            const vOut = run(["--version"]);
+            if (!vOut.includes(ver)) throw new Error(`version mismatch: ${vOut}`);
+            const zhOut = run(["--help"]);
+            if (!zhOut.includes("用法")) throw new Error(`missing zh help marker in: ${zhOut.slice(0, 300)}`);
+            const enOut = run(["--help"], { OMP_ZH: "0" });
+            if (!enOut.includes("USAGE") || enOut.includes("用法")) {
+              throw new Error(`OMP_ZH=0 failed: ${enOut.slice(0, 300)}`);
+            }
+            console.log(`smoke OK: ${vOut.trim()}`);
+          '
 
       - name: 收集对应平台原生插件与校验清单
         shell: bash
         run: |
           ADDON_ARG=()
-          # 优先取侧载内已有的 .node，交叉编译目标则直接 npm pack 拉取对应平台插件
-          FOUND_NODE=$(find build-sidecar/node_modules -name '*.node' 2>/dev/null | head -n1 || true)
-          if [[ -n "${{ matrix.cross_target }}" || -z "$FOUND_NODE" ]]; then
-            mkdir -p /tmp/addon && cd /tmp/addon
+          # 原生目标直接复用侧载内已有的 .node；交叉编译目标强制从 npm 拉取对应架构插件，绝不混入宿主机架构的 .node
+          FOUND_NODE=""
+          if [[ -z "${{ matrix.cross_target }}" ]]; then
+            FOUND_NODE=$(find build-sidecar/node_modules -name '*.node' 2>/dev/null | head -n1 || true)
+          fi
+          if [[ -z "$FOUND_NODE" ]]; then
+            rm -rf /tmp/addon && mkdir -p /tmp/addon && cd /tmp/addon
             if npm pack "${{ matrix.addon_pkg }}@${{ needs.resolve.outputs.version }}" --silent >/dev/null 2>&1; then
               tar -xzf ./*.tgz
               FOUND_NODE=$(find /tmp/addon/package -name '*.node' | head -n1 || true)

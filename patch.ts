@@ -503,9 +503,15 @@ const fetchPrebuiltNative = async (
 			return undefined;
 		}
 		const tmp = `${destination}.${process.pid}.dl.tmp`;
-		await Bun.write(tmp, buf);
-		await makeExecutable(tmp);
-		await fs.rename(tmp, destination);
+		try {
+			await fs.mkdir(path.dirname(destination), { recursive: true });
+			await Bun.write(tmp, buf);
+			await makeExecutable(tmp);
+			await fs.rename(tmp, destination);
+		} catch (err) {
+			await fs.rm(tmp, { force: true }).catch(() => {});
+			throw err;
+		}
 		await touchFastpathStamp(version, sourceHash);
 		console.error(`已安装预编译二进制：${destination}`);
 		return destination;
@@ -558,7 +564,15 @@ const compileNative = async (
 		if (prebuilt) return prebuilt;
 	}
 
-	const out = `${destination}.${process.pid}.tmp`;
+	// Bun on Windows (or targeting Windows) automatically appends `.exe` when
+	// `--outfile` does not already end with `.exe`. Keep `.exe` at the very end
+	// of temp filenames so `existsSync(out)` and `fs.rename` see the real file.
+	const isWinOut = IS_WINDOWS || Boolean(opts.target?.includes("windows")) || destination.toLowerCase().endsWith(".exe");
+	const makeTempOut = (tag: string): string => isWinOut
+		? `${destination.replace(/\.exe$/i, "")}.${process.pid}.${tag}.exe`
+		: `${destination}.${process.pid}.${tag}`;
+	await fs.mkdir(path.dirname(destination), { recursive: true });
+	const out = makeTempOut("tmp");
 	// Only regular files are embeddable. The backup directory the patcher writes
 	// next to the bundle (`dist/.omp-zh-backup/`) is a directory: handing it to
 	// `bun build` makes bun treat it as an entry point and abort with
@@ -585,7 +599,8 @@ const compileNative = async (
 	});
 	if (proc.exitCode !== 0 || !existsSync(out)) {
 		await fs.rm(out, { force: true });
-		const why = proc.stderr.toString().trim().split("\n").pop() ?? `exit ${proc.exitCode}`;
+		const stderrLine = proc.stderr.toString().trim().split("\n").filter(Boolean).pop();
+		const why = stderrLine ?? (proc.exitCode === 0 ? `未生成输出文件 ${out}` : `exit ${proc.exitCode}`);
 		console.error(`预编译失败，继续使用 JS 路径（启动稍慢）：${why}`);
 		return undefined;
 	}
@@ -617,7 +632,7 @@ const compileNative = async (
 				}
 			}
 			if (orderFiles.length > 0) {
-				const pgoOut = `${destination}.${process.pid}.pgo.tmp`;
+				const pgoOut = makeTempOut("pgo.tmp");
 				const pgoProc = Bun.spawnSync(
 					[bunExe, ...baseBuildArgs, `--bytecode-order=${orderFiles.join(",")}`, "--outfile", pgoOut],
 					{ cwd, stdout: "ignore", stderr: "pipe" },
@@ -2856,7 +2871,9 @@ const planPath = (hash: string) => path.join(WORK, "plans", `${hash}.json.gz`);
 // that passed verification. Replaying it must reproduce the entire output.
 const planSignature = async (dict: Record<string, string>) => {
 	const sources = ["patch.ts", "tools/fast-ast.ts", "tools/classifier.ts", "tools/semantic-anchor.ts", "tools/patch-templates.ts", "tools/sql-guard.ts", "tools/loose-anchor.ts", "tools/anchor-worker.ts", "tools/audit.mjs"];
-	const hashes = await Promise.all(sources.map(async file => sha256(await Bun.file(path.join(WORK, file)).text())));
+	const hashes = await Promise.all(
+		sources.map(async file => sha256((await Bun.file(path.join(WORK, file)).text()).replace(/\r\n/g, "\n"))),
+	);
 	return sha256(JSON.stringify([hashes, dict]));
 };
 
