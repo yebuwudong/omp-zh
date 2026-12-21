@@ -450,75 +450,8 @@ const newerVersion = (a: string, b: string): boolean => {
  * slower Chinese UI beats no Chinese UI.
  */
 interface CompileNativeOptions {
-	target?: string;
-	outfile?: string;
 	noPgo?: boolean;
-	noPrebuilt?: boolean;
 }
-
-const currentPlatformSlug = (): string | undefined => {
-	const osMap: Record<string, string> = { linux: "linux", darwin: "darwin", win32: "windows" };
-	const archMap: Record<string, string> = { x64: "x64", arm64: "arm64" };
-	const p = osMap[process.platform];
-	const a = archMap[process.arch];
-	return p && a ? `${p}-${a}` : undefined;
-};
-
-/**
- * Best-effort download of a matching precompiled binary from GitHub Releases.
- *
- * Strictly verifies BOTH:
- *   1. `manifest.patchedCliSha256 === sourceHash` — guarantees byte-identical
- *      translations/patches (local dict edits automatically build locally).
- *   2. Downloaded binary SHA-256 matches the release manifest + executable magic.
- */
-const fetchPrebuiltNative = async (
-	version: string,
-	sourceHash: string,
-	destination: string,
-): Promise<string | undefined> => {
-	if (process.env.OMP_ZH_PREBUILT === "0" || process.env.OMP_ZH_LOCAL_BUILD === "1") return undefined;
-	const slug = currentPlatformSlug();
-	if (!slug) return undefined;
-	const repo = process.env.OMP_ZH_PREBUILT_REPO ?? "yebuwudong/omp-zh";
-	const baseUrl = `https://github.com/${repo}/releases/download/omp-${version}`;
-	try {
-		const res = await fetch(`${baseUrl}/manifest-release.json`, { signal: AbortSignal.timeout(4000) });
-		if (!res.ok) return undefined;
-		const manifest = await res.json() as {
-			version?: string;
-			patchedCliSha256?: string;
-			assets?: Record<string, { file: string; sha256: string }>;
-		};
-		if (manifest.patchedCliSha256 !== sourceHash) return undefined;
-		const entry = manifest.assets?.[slug];
-		if (!entry?.file || !/^[a-f0-9]{64}$/.test(entry.sha256)) return undefined;
-		console.error(`命中官方预编译发布（omp-${version} / ${slug}），正在下载……`);
-		const binRes = await fetch(`${baseUrl}/${entry.file}`, { signal: AbortSignal.timeout(120_000) });
-		if (!binRes.ok) return undefined;
-		const buf = new Uint8Array(await binRes.arrayBuffer());
-		const actualHash = crypto.createHash("sha256").update(buf).digest("hex");
-		if (actualHash !== entry.sha256 || !isNativeBinary(buf)) {
-			console.error("预编译产物校验未通过，改用本地编译。");
-			return undefined;
-		}
-		const tmp = `${destination}.${process.pid}.dl.tmp`;
-		try {
-			await fs.mkdir(path.dirname(destination), { recursive: true });
-			await Bun.write(tmp, buf);
-			await makeExecutable(tmp);
-			await fs.rename(tmp, destination);
-		} catch (err) {
-			await fs.rm(tmp, { force: true }).catch(() => {});
-			throw err;
-		}
-		await touchFastpathStamp(version, sourceHash);
-		console.error(`已安装预编译二进制：${destination}`);
-		return destination;
-	} catch {
-		return undefined;
-	}
-};
 
 const copySidecarNativeAddons = async (cwd: string, distDir: string, version: string): Promise<void> => {
 	const addon = (await fs.readdir(distDir).catch(() => [] as string[])).length > 0
@@ -544,7 +477,7 @@ const compileNative = async (
 	opts: CompileNativeOptions = {},
 ): Promise<string | undefined> => {
 	if (process.env.OMP_ZH_NO_NATIVE === "1") return undefined;
-	const destination = opts.outfile ? path.resolve(opts.outfile) : nativeBinaryPath(version);
+	const destination = nativeBinaryPath(version);
 	const sourceHash = expectedHash ?? sha256(await readBundle(cli));
 	// cwd must be inside the sidecar so `bun build` resolves the package's own
 	// dependencies (`@oh-my-pi/pi-natives/vcs` and friends); from an unrelated
@@ -553,21 +486,13 @@ const compileNative = async (
 	const distDir = path.dirname(cli);
 
 	// Place the platform `.node` addon in `~/.omp/natives/<version>/` before
-	// PGO tracing or prebuilt download so the binary can dlopen it immediately.
-	if (!opts.target) {
-		await copySidecarNativeAddons(cwd, distDir, version);
-	}
+	// PGO tracing so the compiled binary can dlopen it immediately.
+	await copySidecarNativeAddons(cwd, distDir, version);
 
-	// Fast path: reuse byte-identical prebuilt release binary when available.
-	if (!opts.target && !opts.outfile && !opts.noPrebuilt) {
-		const prebuilt = await fetchPrebuiltNative(version, sourceHash, destination);
-		if (prebuilt) return prebuilt;
-	}
-
-	// Bun on Windows (or targeting Windows) automatically appends `.exe` when
-	// `--outfile` does not already end with `.exe`. Keep `.exe` at the very end
-	// of temp filenames so `existsSync(out)` and `fs.rename` see the real file.
-	const isWinOut = IS_WINDOWS || Boolean(opts.target?.includes("windows")) || destination.toLowerCase().endsWith(".exe");
+	// Bun on Windows automatically appends `.exe` when `--outfile` does not
+	// already end with `.exe`. Keep `.exe` at the very end of temp filenames
+	// so `existsSync(out)` and `fs.rename` see the real file.
+	const isWinOut = IS_WINDOWS || destination.toLowerCase().endsWith(".exe");
 	const makeTempOut = (tag: string): string => isWinOut
 		? `${destination.replace(/\.exe$/i, "")}.${process.pid}.${tag}.exe`
 		: `${destination}.${process.pid}.${tag}`;
@@ -583,8 +508,7 @@ const compileNative = async (
 	if (assets.length === 0) {
 		console.error("警告：产物目录没有可嵌入的静态资源，编译产物可能只能用于 --version");
 	}
-	const targetArgs = opts.target ? [`--target=${opts.target}`] : [];
-	console.error(`正在预编译字节码二进制（含 ${assets.length} 个静态资源${opts.target ? `，目标 ${opts.target}` : ""}）：${out} …`);
+	console.error(`正在预编译字节码二进制（含 ${assets.length} 个静态资源）：${out} …`);
 	// The compiled binary embeds the bun that built it, and the sidecar aborts
 	// on a bun older than its engine floor. So the build must run with a bun
 	// that satisfies the floor, not with whatever `bun` is on PATH.
@@ -592,7 +516,7 @@ const compileNative = async (
 	const baseBuildArgs = [
 		"build", "--compile", "--bytecode", "--format=esm",
 		"--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig",
-		...targetArgs, ...assets.flat(), cli,
+		...assets.flat(), cli,
 	];
 	const proc = Bun.spawnSync([bunExe, ...baseBuildArgs, "--outfile", out], {
 		cwd, stdout: "ignore", stderr: "pipe",
@@ -610,7 +534,7 @@ const compileNative = async (
 	// BUN_BYTECODE_ORDER_OUT and repack bytecode contiguously so the OS kernel
 	// faults far fewer pages on cold start (~15–30ms faster cold start on disk).
 	let finalOut = out;
-	const enablePgo = !opts.target && !opts.noPgo && process.env.OMP_ZH_NO_PGO !== "1";
+	const enablePgo = !opts.noPgo && process.env.OMP_ZH_NO_PGO !== "1";
 	if (enablePgo) {
 		const orderPrefix = path.join(os.tmpdir(), `omp-zh-order-${process.pid}`);
 		const tracePlans: [string[], string][] = [
@@ -654,15 +578,13 @@ const compileNative = async (
 	}
 
 	// A restore or another patch may have replaced cli.js during the build.
-	if (!opts.outfile && sha256(await readBundle(cli)) !== sourceHash) {
+	if (sha256(await readBundle(cli)) !== sourceHash) {
 		await fs.rm(finalOut, { force: true });
 		return undefined;
 	}
 	await fs.mkdir(path.dirname(destination), { recursive: true });
 	await fs.rename(finalOut, destination);
-	if (!opts.outfile && !opts.target) {
-		await touchFastpathStamp(version, sourceHash);
-	}
+	await touchFastpathStamp(version, sourceHash);
 	console.error(`已生成字节码二进制：${destination}`);
 	return destination;
 };
@@ -3733,29 +3655,12 @@ else if (command === "setup") {
 }
 else if (command === "native") {
 	const rest = process.argv.slice(3);
-	const flagVal = (name: string): string | undefined => {
-		const idx = rest.indexOf(name);
-		return idx !== -1 ? rest[idx + 1] : undefined;
-	};
-	const outfile = flagVal("--outfile");
-	const target = flagVal("--target");
-	let version = TARGET.version;
-	if (!version && outfile) {
-		const pkgPath = path.resolve(path.dirname(CLI_PATH), "..", "package.json");
-		try {
-			const pkg = JSON.parse(await Bun.file(pkgPath).text()) as { version?: string };
-			version = pkg.version;
-		} catch { /* ignore */ }
-	}
-	if (!outfile && (TARGET.kind !== "sidecar" || !version)) {
-		console.error("native: 仅二进制安装（侧载）需要预编译，就地安装的 JS 产物已是最优路径（或传入 --outfile <路径> 导出独立二进制）");
+	if (TARGET.kind !== "sidecar" || !TARGET.version) {
+		console.error("native: 仅二进制安装（侧载）需要预编译，就地安装的 JS 产物已是最优路径");
 		process.exit(1);
 	}
-	const built = await compileNative(CLI_PATH, version ?? "0.0.0", undefined, {
-		target,
-		outfile,
+	const built = await compileNative(CLI_PATH, TARGET.version, undefined, {
 		noPgo: rest.includes("--no-pgo"),
-		noPrebuilt: rest.includes("--no-prebuilt"),
 	});
 	if (!built) process.exit(1);
 }

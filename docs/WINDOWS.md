@@ -66,11 +66,11 @@ $env:OMP_PKG = 'C:\path\to\dist\cli.js'      # 直接指定产物
 |---|---|---|
 | 启动器 | `bin/omp-zh`（零 Fork 快路径 sh） | `bin/omp-zh.cmd`（优先 `omp-zh-native.exe`，回退 Bun） |
 | 放到 PATH | 软链 `~/.local/bin`（不覆盖已有） | 复制到 `%APPDATA%\npm` |
-| 预编译字节码二进制 | 默认启用（支持自动复用官方 Release 或本地 PGO 编译） | **已启用**（支持自动复用 `omp-zh-windows-x64.exe` 或本地编译；可设 `OMP_ZH_NO_NATIVE=1` 跳过） |
+| 预编译字节码二进制 | 默认启用（后台本地两阶段 PGO 编译） | **已启用**（后台本地编译 `omp-zh-native.exe`；可设 `OMP_ZH_NO_NATIVE=1` 跳过） |
 | 权限位 | `chmod +x` | 不适用（改 `.cmd` 内容） |
 | 一键安装 | `install.sh`（sh） | `install.ps1`（PowerShell） |
 
-Windows 端现已同步支持预编译 `omp-zh-native.exe`：若远端 Release 有字节一致的 `omp-zh-windows-x64.exe` 将直接下载校验复用，否则在后台本地编译；编译期间或设 `OMP_ZH_NO_NATIVE=1` 时，`omp-zh.cmd` 自动回退 Bun 直接运行 JS。
+Windows 端现已同步支持后台本地预编译 `omp-zh-native.exe`；编译期间或设 `OMP_ZH_NO_NATIVE=1` 时，`omp-zh.cmd` 自动回退 Bun 直接运行 JS。
 
 批处理里 sh 分支用 POSIX 正斜杠、bun 分支用反斜杠——这是 `.cmd` 解析器的要求，
 手工改启动器时务必保留。

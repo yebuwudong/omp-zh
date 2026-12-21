@@ -7,7 +7,7 @@
 
 ---
 
-## omp 19.8.6 — 2026-12-22（重大更新：翻译质量、覆盖率、冷启动与全平台预编译）
+## omp 19.8.6 — 2026-12-22（重大更新：翻译质量、覆盖率、冷启动与工具链提速）
 
 > **建议所有现有用户重新执行一次安装命令或 `git pull && ./omp-zh.sh apply` 获取本次全面升级。**
 
@@ -32,11 +32,7 @@
 - **零 Fork 快路径启动器**：重构 POSIX `bin/omp-zh`，未升级时仅靠 shell 内置 `stat` 校验原生二进制与 `.omp-zh-fastpath` 戳记直接 `exec`，不再每次启动冷读 313 MB 官方 `omp --version` 与 100 MB `bun --version`；同步修复 `native_ok()` 漏认 macOS Mach-O 魔数导致回退慢速 JS 的问题。
 - **两阶段 PGO 字节码重排**：`compileNative()` 默认启用 `--no-compile-autoload-dotenv --no-compile-autoload-bunfig`，并经 `BUN_BYTECODE_ORDER_OUT` 采集启动热路径后用 `--bytecode-order` 重排字节码页，大幅减少冷启动磁盘缺页。
 - **真实 ext4 磁盘冷启动实测（arm64）**：`bin/omp-zh --help` 冷启动 **717 ms → 342 ms（2.1×）**、`models --help` 冷启动 **1331 ms → 572 ms（2.3×）**，均快于官方 313 MB 原生二进制（491 ms / 1113 ms）。
-
-### 全平台预编译发布支持
-
-- 新增 [.github/workflows/release-binaries.yml](.github/workflows/release-binaries.yml) 与 [tools/build-release.ts](tools/build-release.ts)，支持 `linux-x64`、`linux-arm64`、`darwin-arm64`、`darwin-x64`、`windows-x64` 五大平台预编译构建与 `manifest-release.json` / `SHA256SUMS.txt` 自动发布。
-- `patch.ts` 放开 Windows 原生预编译支持（`omp-zh-native.exe`，`omp-zh.cmd` 优先调用并自动回退 Bun），并新增 `fetchPrebuiltNative()` 在 `patchedCliSha256` 与二进制 SHA-256 严格一致时免编译自动复用。
+- **Windows 本地原生编译支持**：`patch.ts` 放开 Windows 原生预编译支持（`omp-zh-native.exe`，`omp-zh.cmd` 优先调用并在缺失时自动回退 Bun）。
 
 ### 工具链与补翻译流水线全面提速
 

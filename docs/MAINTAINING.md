@@ -27,10 +27,10 @@
 ├── dict-extra.json              # 增量词典（版本适配新增条目，2 空格缩进、未排序）
 ├── glossary.json                # 统一术语表、中文风格规范与 few-shot 示例（注入翻译 Prompt）
 ├── plans/                       # 按原包 SHA-256 缓存的已验证补丁位置
-├── tools/                       # fast-ast、classifier、audit-quality、build-release、补译与门禁
+├── tools/                       # fast-ast、classifier、audit-quality、补译与门禁
 ├── analysis/                    # 上游产物的分析笔记
 ├── assets/                      # logo
-└── .github/workflows/           # self-test（门禁）、upstream-watch（探测）、release-binaries（全平台预编译）
+└── .github/workflows/           # self-test（门禁）、upstream-watch（上游探测）
 ```
 
 `bin/`（启动器）与 `runtime/`（侧载运行时，含上游闭源包）是本地产物，不入库。
@@ -51,7 +51,7 @@
 | `probe <key>` | 打印某个字符串在所有出现点的 AST 角色与判定结果 |
 | `anchors` | 全量锚点体检（按 find 在产物中的命中次数与唯一性） |
 | `migrate` | 把旧版本备份目录迁移到共享备份目录 |
-| `native` | 单独重建预编译二进制（支持 `--target` / `--outfile` / `--no-pgo` / `--no-prebuilt`） |
+| `native` | 单独重建本地预编译二进制（支持 `--no-pgo` 跳过 PGO 采样） |
 | `setup` | 安装脚本和平台脚本 `apply` 的入口，执行汉化、值标签、回退及锚点断言，默认启用监听 |
 | `unwatch` | 移除用户级监听，保留当前汉化 |
 
@@ -68,7 +68,7 @@
 5. **注入运行时**：词典变量、查表函数、值标签映射函数插在产物开头；`OMP_ZH=0`
    时全部函数原样返回，即完全英文行为。
 6. **生成启动器**（仅 sidecar）：POSIX `bin/omp-zh` 顶部采用零 Fork 快路径（shell 内置 `stat` 校验原生二进制与 `.omp-zh-fastpath` 戳记后直接 `exec`）；版本变化或二进制缺失时才走慢路径探查 `omp --version` 并回退 Bun 运行 JS。Windows `omp-zh.cmd` 同样优先执行 `omp-zh-native.exe`。
-7. **预编译与发布复用**：见[下方](#预编译字节码二进制)。
+7. **本地预编译**：见[下方](#预编译字节码二进制)。
 
 ## 补丁器的判定规则
 
@@ -197,9 +197,9 @@ bun tools/audit-quality.ts [--fix-mechanical]       # 64ms 全量词典质量体
 
 `tools/watch.ts` 在 Linux 上注册 `omp-zh-watch.path` 和同名用户服务。登录或 `PathChanged` 触发时执行 `watch.ts --once`，`ExitType=cgroup` 让后台清理和编译进程完成后再结束服务。macOS、Windows 和缺少 systemd 的 Linux 桌面使用 `fs.watch`。自动任务设置 `OMP_ZH_WATCH=0` 调用 `patch.ts setup`，避免重复安装监听器。直接运行 `bun patch.ts apply` 只执行补丁流程。
 
-## 预编译字节码二进制与全平台发布
+## 预编译字节码二进制
 
-`apply` 在后台把 `runtime/<版本>/cli.js` 编译成独立字节码二进制（`omp-zh-native` / `omp-zh-native.exe`，约 200 MB），默认启用两项冷启动优化：
+`apply` 在后台把 `runtime/<版本>/cli.js` 编译成独立字节码二进制（`omp-zh-native` / `omp-zh-native.exe`，约 250 MB），默认启用两项冷启动优化：
 
 - `--no-compile-autoload-dotenv --no-compile-autoload-bunfig` 关闭运行期配置文件探测；
 - 两阶段 PGO 布局重排：先生成一阶段二进制并运行 `--version` / `--help` / `models --help` 写入 `BUN_BYTECODE_ORDER_OUT`，再带 `--bytecode-order` 二次打包，使启动热路径字节码页连续分布。
@@ -210,8 +210,6 @@ bun tools/audit-quality.ts [--fix-mechanical]       # 64ms 全量词典质量体
    否则只报 `Failed to generate bytecode`。
 2. 编译的 cwd 必须在侧载目录内，否则 `@oh-my-pi/pi-natives/vcs` 子路径导出解析失败。
 3. 二进制必须比 `cli.js` 新（`-nt`）：`apply` 先删旧二进制与 `.omp-zh-fastpath` 戳记，`restore` 一并删除。
-
-**全平台预编译发布**：推送 `omp-<版本>` 标签或手动触发 [.github/workflows/release-binaries.yml](../.github/workflows/release-binaries.yml) 会并行构建 `linux-x64`、`linux-arm64`、`darwin-arm64`、`darwin-x64`、`windows-x64` 五个目标，并通过 [tools/build-release.ts](../tools/build-release.ts) 校验所有平台 `patchedCliSha256` 一致后发布 `manifest-release.json` 与 `SHA256SUMS.txt`。本地 `compileNative()` 会先尝试免编译下载校验完全一致的预编译产物，未命中时自动回退本地 PGO 编译。
 
 后台编译失败时记录日志并回退 JS 路径，不让 `apply` 失败。需要 Bun ≥ 1.4.4；
 旧版本编出的二进制会报 `Bun runtime must be >= 1.4.4`，重跑 `bun patch.ts native` 即可。

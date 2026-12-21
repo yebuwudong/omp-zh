@@ -16,7 +16,7 @@
 > **重大更新（omp 19.8.6）——建议所有用户重新执行一次[安装命令](#安装)升级：**
 > - **翻译质量与覆盖率大幅提升**：新增 1,260+ 条 19.8.6 译文，彻底补齐 `/mcp`、`/ssh`、`/todo`、`/marketplace`、`/skills` 帮助页与 33 处交互确认/输入弹窗的英文残留；建立统一术语表与自动化质量体检，历史词典问题清零。
 > - **冷启动提速超 2 倍**：启动器改用零子进程快路径，字节码二进制启用两阶段 PGO 布局重排，冷启动直降 **2.1×–2.3×**（已反超官方原生二进制）。
-> - **新增全平台预编译与工具链全面提速**：支持 Linux / macOS / Windows 五大平台预编译自动校验复用；补丁器、门禁测试与补译流水线全线迁移至 Rust 原生 `oxc-parser` 并行化（全套测试 55s → ~6s，缺口与巡检工具提速 7×–25×）。
+> - **Windows 原生编译与工具链全面提速**：Linux / macOS / Windows 均支持后台本地预编译（含 Windows `omp-zh-native.exe`）；补丁器、门禁测试与补译流水线全线迁移至 Rust 原生 `oxc-parser` 并行化（全套测试 55s → ~6s，缺口与巡检工具提速 7×–25×）。
 
 > **安装命令只需执行一次。** 升级完成后，以后照常升级 omp，补丁会在后台自动应用。已打开的界面重新启动后即可加载新译文。
 
@@ -116,9 +116,9 @@ OMP_ZH=0 omp        # npm / bun -g 就地安装
 
 细节见 [docs/MAINTAINING.md](docs/MAINTAINING.md) 与 [CHANGELOG.md](./CHANGELOG.md)。
 
-## 启动性能与全平台预编译
+## 启动性能与本地预编译
 
-侧载运行时是约 23 MB 的 JS 产物，每次直接用 Bun 运行都要重新解析编译。`apply` 会自动提供带字节码的独立原生二进制（`runtime/<版本>/omp-zh-native` / `omp-zh-native.exe`），并做两项关键冷启动优化：
+侧载运行时是约 23 MB 的 JS 产物，每次直接用 Bun 运行都要重新解析编译。`apply` 会在后台自动将其本地编译为带字节码的独立原生二进制（`runtime/<版本>/omp-zh-native` / `omp-zh-native.exe`），并做两项关键冷启动优化：
 
 1. **零 Fork 快路径启动器**：POSIX 启动器在顶层用纯 shell 内置 `stat` 校验原生二进制与戳记，未升级时零子进程直接 `exec`，免去每次启动额外拉起官方 `omp --version`（313 MB）与 `bun --version`（100 MB）的冷读开销。
 2. **两阶段 PGO 字节码重排**：编译时关闭无用 autoload 并通过 `BUN_BYTECODE_ORDER_OUT` 采样启动热路径，以 `--bytecode-order` 连续重排字节码页，大幅减少冷启动随机磁盘缺页。
@@ -132,7 +132,7 @@ OMP_ZH=0 omp        # npm / bun -g 就地安装
 | `models --help` 热启动（中位） | 295 ms | **217 ms** | 147 ms | 消除启动器子进程开销 |
 | bun 直接运行 JS（回退路径） | ~750–1100 ms | ~750–1100 ms | — | 仅在无原生二进制时回退 |
 
-**全平台预编译发布**：仓库已提供自动化预编译工作流，覆盖 `linux-x64`、`linux-arm64`、`darwin-arm64`、`darwin-x64`、`windows-x64` 五大平台。本地执行 `apply` 或 `bun patch.ts native` 时，若远端 Release 的 `patchedCliSha256` 与本地补丁产物完全字节一致且 SHA-256 校验通过，将直接免编译复用；若本地修改了词典或未发布对应版本，则自动回退本地 PGO 编译（可设 `OMP_ZH_PREBUILT=0` 强制本地编译、`OMP_ZH_NO_PGO=1` 跳过 PGO、`OMP_ZH_NO_NATIVE=1` 禁用原生二进制）。
+后台本地编译不阻塞前台使用（完成前自动走 JS 路径，完成后下次启动自动切到快路径；可设 `OMP_ZH_NO_PGO=1` 仅做单阶段编译、`OMP_ZH_NO_NATIVE=1` 禁用原生二进制，也可执行 `bun patch.ts native` 手动重建）。
 
 原包、补丁规则和词典与已验证记录（`plans/`）匹配时，`apply` 直接复用补丁位置并核对产物 SHA-256；全套开发/测试/补译工具已全线迁移至 Rust 原生 `oxc-parser` 并行化（`./omp-zh.sh test` 由约 55 秒降至约 6 秒，核心巡检与测试脚本提速 7×–25×）。
 
