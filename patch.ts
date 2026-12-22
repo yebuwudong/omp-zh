@@ -1418,8 +1418,13 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 		{ name: "keybinding hints", find: 'i.push(le([O(r.label,"muted")]))', replace: `i.push(le([O(Object.hasOwn(__omp_i18n_d,r.label)?__omp_i18n_d[r.label]:r.label,"muted")]))`, all: true,
 	  // v19.2.0: 键位行改由 Tpd(e) 渲染（role:"omp.overlay.hints" 复用），
 	  // 仍按运行时词典精确查表，不走子串替换。
-	  alts: [{ find: 'function Tpd(e){return E("row",{align:"center",gap:"xs",children:[E("kbd",{keys:e.keys},void 0,!1,void 0,this),E("text",{spans:[{s:"muted",t:e.label}]},void 0,!1,void 0,this)]},e.nodeKey,!0,void 0,this)}',
-	    replace: 'function Tpd(e){return E("row",{align:"center",gap:"xs",children:[E("kbd",{keys:e.keys},void 0,!1,void 0,this),E("text",{spans:[{s:"muted",t:Object.hasOwn(__omp_i18n_d,e.label)?__omp_i18n_d[e.label]:e.label}]},void 0,!1,void 0,this)]},e.nodeKey,!0,void 0,this)}' }] },
+	  alts: [
+	    { find: 'function Tpd(e){return E("row",{align:"center",gap:"xs",children:[E("kbd",{keys:e.keys},void 0,!1,void 0,this),E("text",{spans:[{s:"muted",t:e.label}]},void 0,!1,void 0,this)]},e.nodeKey,!0,void 0,this)}',
+	      replace: 'function Tpd(e){return E("row",{align:"center",gap:"xs",children:[E("kbd",{keys:e.keys},void 0,!1,void 0,this),E("text",{spans:[{s:"muted",t:Object.hasOwn(__omp_i18n_d,e.label)?__omp_i18n_d[e.label]:e.label}]},void 0,!1,void 0,this)]},e.nodeKey,!0,void 0,this)}' },
+	    // v19.8.9: hintsNode 改用行内文本 span 构造器（旧 Tpd 组件与 5 参 jsx 工厂均消失）。
+	    { find: 'P("text",{spans:[O(r.label,"muted")]})',
+	      replace: 'P("text",{spans:[O(Object.hasOwn(__omp_i18n_d,r.label)?__omp_i18n_d[r.label]:r.label,"muted")]})' },
+	  ] },
 		{ name: "model panel title (provider)", find: 'r=`${t.label} \\xB7 ${t.annotation??"0"} models${n}`;', replace: `r=${FN_FRAG}(\`\${t.label} \\xB7 \${t.annotation??"0"} models\${n}\`);`,
 	  // v19.2.0: 标题改由 case"provider" 的三个分支拼装（锁定/刷新中/正常）。
 	  alts: [{ find: 'case"provider":a=i.locked?`${i.label} \\xB7 not configured`:t.isRefreshing(i.providerId)?`${i.label} \\xB7 refreshing model list\\u2026`:`${i.label} \\xB7 ${i.annotation??"0"} models${s}`;break;',
@@ -1491,7 +1496,9 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	// Wrap the template so the finished string resolves through the dictionary.
 	{ name: "hotkeys browse-history action", find: 'action:`Move cursor / browse history (${Ne("up")} when empty)`', replace: `action:${FN_FRAG}(\`Move cursor / browse history (\${Ne("up")} when empty)\`)` },
 
-	{ name: "settings panel title", find: 'oi(e,"Settings")', replace: `oi(e,${FN}("Settings"))` },
+	{ name: "settings panel title", find: 'oi(e,"Settings")', replace: `oi(e,${FN}("Settings"))`,
+	  // v19.8.9: 标题并入模态返回对象的 title 字段，不再经 oi() 调用。
+	  alts: [{ find: 'return{title:"Settings",values:', replace: `return{title:${FN}("Settings"),values:` }] },
 	{ name: "btw history title", find: 'oi(e,"BTW history")', replace: `oi(e,${FN}("BTW history"))` },
 	// two render paths of the same panel share the literal
 	{ name: "agent hub title", find: 'oi(e,"Agent Hub")', replace: `oi(e,${FN}("Agent Hub"))`, all: true },
