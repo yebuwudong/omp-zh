@@ -8724,5 +8724,14 @@
   "Tip: Press ": "提示：按 ",
   "unavailable: ": "不可用：",
   "Validation": "验证",
-  "Work happens on a new wt/* branch; this checkout stays untouched.": "工作将在新的 wt/* 分支上进行；当前检出不受影响。"
+  "Work happens on a new wt/* branch; this checkout stays untouched.": "工作将在新的 wt/* 分支上进行；当前检出不受影响。",
+  "Reuse a provider-side session ID for continuity and cache scoping": "复用提供商侧会话 ID，以保持连续性和缓存范围",
+  "Override the provider prompt-cache key for this session": "覆盖此会话的提供商提示词缓存键",
+  "Fork a saved session (by ID prefix or path) into a new session": "将已保存的会话（按 ID 前缀或路径）分叉为新会话",
+  "Load an exact allowlisted extension module by absolute path (repeatable)": "按绝对路径加载精确指定的白名单扩展模块（可重复）",
+  "Add a local plugin directory to discovery (repeatable)": "添加本地插件目录到发现路径（可重复）",
+  "Sarvam Token Factory models": "Sarvam Token Factory 模型",
+  "Minimize / expand the latest aside or /btw note": "最小化 / 展开最新的旁注或 /btw 备注",
+  "Toggle loop mode: re-send the next prompt after every yield, bounded by a count or duration or gated by a --while/--until command. Abort pauses the loop; /loop off ends it.": "切换循环模式：每次让出后重新发送下一条提示词，可由次数或时长限制，或通过 --while/--until 命令设限。中止会暂停循环；/loop off 结束循环。",
+  "SARVAM_API_KEY             - Sarvam Token Factory models": "SARVAM_API_KEY             - Sarvam Token Factory 模型"
 }

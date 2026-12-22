@@ -62,6 +62,7 @@ test)
 	bun tools/check-panel-coverage.ts >"$TMPDIR_TEST/5.out" 2>&1 & P5=$!
 	bun tools/check-data-safety.ts >"$TMPDIR_TEST/6.out" 2>&1 & P6=$!
 	(OMP_ZH=0 bun tools/test-value-labels.ts && OMP_ZH=0 bun tools/test-anchors.ts) >"$TMPDIR_TEST/7.out" 2>&1 & P7=$!
+	(bun tools/test-render-hooks.ts && OMP_ZH=0 bun tools/test-render-hooks.ts) >"$TMPDIR_TEST/8.out" 2>&1 & P8=$!
 
 	FAIL=0
 	wait "$P1" || FAIL=1
@@ -71,6 +72,7 @@ test)
 	wait "$P5" || FAIL=1
 	wait "$P6" || FAIL=1
 	wait "$P7" || FAIL=1
+	wait "$P8" || FAIL=1
 
 	cat "$TMPDIR_TEST/1.out"
 	echo
@@ -89,6 +91,9 @@ test)
 	echo
 	echo "--- OMP_ZH=0 回退检查 ---"
 	cat "$TMPDIR_TEST/7.out"
+	echo
+	echo "--- 渲染层运行时翻译门禁（动态标签 / 模板 / 内容区屏蔽 / OMP_ZH=0）---"
+	cat "$TMPDIR_TEST/8.out"
 
 	exit "$FAIL"
 	;;

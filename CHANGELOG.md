@@ -9,7 +9,12 @@
 
 ## omp 19.8.9 — 2026-12-22
 
-- 修复升级到 `19.8.9` 后自动汉化中断：键位提示行改用行内文本 span 构造器，设置面板标题并入模态返回对象的 `title` 字段，两处锚点均补充新版本适配。
+- **通用渲染层翻译（面向未来未知改动）**：新增 [tools/render-hooks.ts](tools/render-hooks.ts)，按 AST 结构自动定位 TUI 渲染内核的三类语义入口——主题 `fg/fgResolved/bg/bgFill/palette/style` 文本方法、`{s,t}` span 序列化循环、元素渲染分发函数——在布局前即时翻译动态标签、标题、拼接文案；不再为每个界面单独补锚点。
+- **运行时 UI 翻译器**：注入 `__omp_i18n_ui`，支持精确词典、保留首尾空白的裁剪查表、`{{placeholder}}` 模板匹配（90 条模板）、结果缓存；在渲染分发处包装显示 props（`label/title/head/spans/...`），并隔离 `md/code/diff/json/doc/web/ansi/image/editor/input/chart/tool` 内容区，保证对话、代码、diff、工具输出与用户输入不被翻译。
+- **CLI 输出层**：非 TUI 的帮助/错误输出经 stdout/stderr 行级翻译（精确 + 模板 + 最长词组替换）；通过 raw mode / alternate screen 自动识别并避让 TUI 帧，不影响助手流式输出。
+- **锚点退役机制**：渲染层激活后，纯显示锚点在未来版本失配时自动退役并记入 `obsoleteAnchors`，不再中断整体打补丁；仅值标签与设置搜索索引 3 个语义锚点保持硬门禁。
+- 修复 19.8.9 两处锚点失配（键位提示行改为行内 span、设置面板标题并入模态 `title` 字段），并补齐 19.8.9 新增 8 条文案译文（帮助 flags、Sarvam 模型、hotkeys 旁注、循环模式 `acpDescription`）。
+- 新增运行时门禁 [tools/test-render-hooks.ts](tools/test-render-hooks.ts)（动态标签 / 占位模板 / 内容区屏蔽 / 输入框保护 / CLI 帮助行 / `OMP_ZH=0`）并接入 `./omp-zh.sh test`。
 - 新增 `omp 19.8.9` 补丁位置缓存 `plans/f6943f85d6ca….json.gz`。
 
 ---

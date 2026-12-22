@@ -6,6 +6,8 @@ import { linkLaunchers, windowsShim } from "./launchers";
 import { renameTokens, resolveAnchorSpellings } from "./loose-anchor";
 import { planSink, planToneTable } from "./semantic-anchor";
 import { looksLikeSql } from "./sql-guard";
+import { parseBabelCompat } from "./fast-ast";
+import { buildUiTemplates, planRenderHooks } from "./render-hooks";
 
 const tempDirs: string[] = [];
 const tempDir = async () => {
@@ -261,5 +263,44 @@ describe("generated source stays parseable", () => {
 			.filter(m => /[\u4e00-\u9fff]/.test(m[0]))
 			.map(m => m[0]);
 		expect(brokenHeads).toEqual([]);
+	});
+});
+
+describe("render-time hook planning", () => {
+	test("discovers theme methods, span serializer and renderer dispatch by structure", () => {
+		const code =
+			'function Br(e,t){Usa.set(e,t)}' +
+			'function pPo(e){return Bzt(Sa,e)??Usa.get(e.kind)}' +
+			'class T{fgSgr(e){return e}fg(e,t){return t}fgResolved(e,t){return t}bg(e,t){return t}bgFill(e,t){return t}style(e,t){return t}}' +
+			'function sr(e,t){if(typeof t==="string")return t;let n="";for(let r of t)n+=r.s?e.style(r.s,r.t):r.t;return n}' +
+			'Br("text",sr);Br("row",sr);Br("col",sr);Br("md",sr);Br("code",sr);Br("list",sr);';
+		const result = planRenderHooks(code, parseBabelCompat(code).program);
+		expect(result.summary.themeMethods).toEqual(expect.arrayContaining(["fg", "fgResolved", "bg", "bgFill", "style"]));
+		expect(result.summary.spanLoops).toBe(1);
+		expect(result.summary.spanWraps).toBeGreaterThan(0);
+		expect(result.summary.spanReturns).toBeGreaterThan(0);
+		expect(result.summary.dispatch).toBe("pPo");
+		expect(result.ops.some(op => op.name === "render.dispatch")).toBe(true);
+	});
+
+	test("builds placeholder template descriptors with named captures", () => {
+		const templates = buildUiTemplates({
+			"{{count}} issues": "{{count}} 个问题",
+			"{{a}} of {{a}}": "{{a}} / {{a}}",
+			"plain": "纯文本",
+		});
+		expect(templates).toHaveLength(2);
+		const count = templates.find(t => t[1] === "{{count}} 个问题");
+		expect(count).toBeTruthy();
+		if (!count) return;
+		const [source, zh, map] = count;
+		const match = new RegExp(source).exec("7 issues");
+		expect(match?.groups?.[map.count]).toBe("7");
+		expect(zh).toBe("{{count}} 个问题");
+		const repeated = templates.find(t => t[1] === "{{a}} / {{a}}");
+		expect(repeated).toBeTruthy();
+		if (!repeated) return;
+		expect(new RegExp(repeated[0]).test("x of x")).toBe(true);
+		expect(new RegExp(repeated[0]).test("x of y")).toBe(false);
 	});
 });

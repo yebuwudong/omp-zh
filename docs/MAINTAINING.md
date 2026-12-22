@@ -65,7 +65,12 @@
    角色判定「显示位 / 数据位 / 逻辑位 / 跳过」。
 4. **改写**：把显示位的字面量包成 `__omp_i18n_t("英文")`；拼接模板整段包成
    `__omp_i18n_f`，由运行时在拼装完成后逐片段查表。
-5. **注入运行时**：词典变量、查表函数、值标签映射函数插在产物开头；`OMP_ZH=0`
+5. **注入渲染层运行时**（[tools/render-hooks.ts](../tools/render-hooks.ts)）：按 AST 结构
+   自动发现主题文本方法（`fg/fgResolved/bg/bgFill/palette/style`）、`{s,t}` span 序列化
+   循环与元素渲染分发函数，注入 `__omp_i18n_ui`（精确 + 裁剪空白 + `{{placeholder}}`
+   模板 + 缓存）。渲染分发处包装显示 props，并对 `md/code/diff/json/doc/web/ansi/image/
+   editor/input/chart/tool` 内容子树提高屏蔽深度，保证对话/代码/diff/工具输出与输入正文
+   原样显示；CLI 帮助/错误另走 stdout/stderr 行级翻译（自动避让 TUI 帧）。`OMP_ZH=0`
    时全部函数原样返回，即完全英文行为。
 6. **生成启动器**（仅 sidecar）：POSIX `bin/omp-zh` 顶部采用零 Fork 快路径（shell 内置 `stat` 校验原生二进制与 `.omp-zh-fastpath` 戳记后直接 `exec`）；版本变化或二进制缺失时才走慢路径探查 `omp --version` 并回退 Bun 运行 JS。Windows `omp-zh.cmd` 同样优先执行 `omp-zh-native.exe`。
 7. **本地预编译**：见[下方](#预编译字节码二进制)。
@@ -113,9 +118,12 @@
 - 通配匹配（`tools/loose-anchor.ts`）能吸收**重命名**，但救不了函数改名、
   调用形态变化、表达式改声明、连锁改名。
 
-失配时优先判断：上游是改了文案，还是删了这段代码？前者补 `alts`，
-后者该锚点应退役（同时删掉对应词典键，避免留下永不命中的死条目）。
-`bun patch.ts anchors` 可以一次性体检全部锚点的命中次数与唯一性。
+**锚点退役策略**：渲染层与 CLI 输出层激活后，纯显示文案锚点在未来版本失配时会自动记入
+`obsoleteAnchors` 并继续应用（文本仍由渲染层翻译）；只有 `settings row value labels
+(submenu)`、`settings row value cell`、`settings row search index` 三个承载语义/查表逻辑
+的锚点保持硬门禁。新增界面文案优先补词典，不再为每个界面新增锚点；若上游新增动态模板
+句子，补一条 `{{placeholder}}` 词典条目即可。`bun tools/test-render-hooks.ts` 验证运行时
+翻译、内容区屏蔽、输入框保护与 CLI 帮助行，`bun patch.ts anchors` 仍可体检剩余锚点。
 
 ## 词典维护
 

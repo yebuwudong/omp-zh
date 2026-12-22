@@ -76,6 +76,21 @@ import * as path from "node:path";
 import { planSink, planToneTable } from "./tools/semantic-anchor";
 import { locateTemplates } from "./tools/patch-templates";
 import { linkLaunchers } from "./tools/launchers";
+import {
+	CONTENT_KINDS,
+	DISPLAY_PROPS,
+	FN_RENDER,
+	FN_UI,
+	UI_CACHE_VAR,
+	UI_CONTENT_VAR,
+	UI_DEPTH_VAR,
+	UI_PROPS_VAR,
+	UI_TPL_VAR,
+	UI_WRAP_CACHE_VAR,
+	buildUiTemplates,
+	planRenderHooks,
+	type RenderHookOp,
+} from "./tools/render-hooks";
 
 /**
  * Locate the installed omp bundle. omp ships in four shapes and only one of
@@ -1812,6 +1827,17 @@ const SEMANTIC_ANCHORS: readonly SemanticAnchor[] = [
 	  entries: { warning: "Warning", error: "Error" } },
 ];
 
+/**
+ * Anchors that carry semantics (value-label lookup / search index), not merely
+ * display text. Display anchors may retire when the render/CLI runtime layer
+ * is active; these three must still match or apply refuses.
+ */
+const REQUIRED_ANCHORS = new Set([
+	"settings row value labels (submenu)",
+	"settings row value cell",
+	"settings row search index",
+]);
+
 // ── scan ────────────────────────────────────────────────────────────────────
 
 interface TemplateSite {
@@ -2381,7 +2407,14 @@ interface AnchorPlan {
 	adapted: { name: string; detail: string }[];
 }
 
-const planAnchors = (code: string, occurrences: Map<string, Occurrence[]>, verdicts: KeyVerdict[], ast: AstNode[], matches?: Map<string, ReturnType<typeof resolveAnchor>>): AnchorPlan => {
+const planAnchors = (
+	code: string,
+	occurrences: Map<string, Occurrence[]>,
+	verdicts: KeyVerdict[],
+	ast: AstNode[],
+	matches?: Map<string, ReturnType<typeof resolveAnchor>>,
+	renderLayer = false,
+): AnchorPlan => {
 	const anchorOps: AnchorPlan["anchorOps"] = [];
 	const obsoleteAnchors: string[] = [];
 	const rescuedKeys = new Set<string>();
@@ -2469,6 +2502,16 @@ const planAnchors = (code: string, occurrences: Map<string, Occurrence[]>, verdi
 				console.warn(`anchor rescued (key wrapped at scan position): ${patch.name}`);
 				continue;
 			}
+			// Display-only anchors are redundant once the render/CLI runtime
+			// layer is active: the same text is translated at paint / stdout
+			// time even when upstream rewrites the call site. A missing anchor
+			// therefore retires instead of aborting the whole patch. Semantic
+			// anchors (value labels, search index) stay strict.
+			if (renderLayer && !REQUIRED_ANCHORS.has(patch.name)) {
+				console.warn(`anchor retired (runtime render layer active): ${patch.name}`);
+				obsoleteAnchors.push(patch.name);
+				continue;
+			}
 			throw new Error(`anchor missing: ${patch.name} (${JSON.stringify(patch.find)})`);
 		}
 		if (hits.length > 1 && !patch.all) {
@@ -2516,7 +2559,7 @@ type PlanOp = {
 	start: number;
 	end: number;
 	wrap: string | null;
-	kind: "literal" | "template" | "anchor";
+	kind: "literal" | "template" | "anchor" | "hook";
 	name?: string;
 	replace?: string;
 	adapted?: string;
@@ -2532,13 +2575,20 @@ const buildPlan = async (code: string, dict: Record<string, string>) => {
 	try {
 		const ast = phase("parse", () => parseBundle(code));
 		const scan = phase("scan", () => scanBundle(code, dict, ast));
-		return assemblePlan(code, dict, scan, await pending);
+		const hooks = phase("hooks", () => planRenderHooks(code, ast));
+		return assemblePlan(code, dict, scan, await pending, hooks);
 	} finally {
 		worker.terminate();
 	}
 };
 
-const assemblePlan = (code: string, dict: Record<string, string>, scan: ScanOutcome, text: TextMatches) => {
+const assemblePlan = (
+	code: string,
+	dict: Record<string, string>,
+	scan: ScanOutcome,
+	text: TextMatches,
+	hooks: { ops: RenderHookOp[]; summary: Record<string, unknown> },
+) => {
 	const { occurrences, templateSites, blocks, semantic } = scan;
 	const verdicts = phase("decide", () => decideAll(occurrences, dict));
 	const ops = phase("collect", () => collectOps(verdicts, blocks));
@@ -2551,9 +2601,20 @@ const assemblePlan = (code: string, dict: Record<string, string>, scan: ScanOutc
 	// wildcard matcher in tools/loose-anchor.ts captures the new spellings and
 	// rewrites the replacement on the fly, so an upgrade no longer needs a
 	// hand-edited anchor.
-	const { anchorOps, obsoleteAnchors, rescuedKeys, rescuedAnchors, rescuedOps } = phase("anchors", () => planAnchors(code, occurrences, verdicts, semantic, text.matches));
+	const renderLayerActive = Boolean(hooks.summary.dispatch);
+	const { anchorOps, obsoleteAnchors, rescuedKeys, rescuedAnchors, rescuedOps } = phase("anchors", () => planAnchors(code, occurrences, verdicts, semantic, text.matches, renderLayerActive));
 
 	const { tmplOps, headOps, spanOps, optionLabelOps } = text;
+	const hookOps: PlanOp[] = hooks.ops.map(op => ({
+		start: op.start,
+		end: op.end,
+		wrap: null,
+		kind: "hook" as const,
+		name: op.name,
+		replace: op.replace,
+	}));
+	const hookMarkers = hooks.ops.map(op => ({ name: op.name, marker: op.marker }));
+	console.log(`render hooks: theme=${String((hooks.summary.themeMethods as string[] | undefined)?.join(",") ?? "")} span-loops=${String(hooks.summary.spanLoops ?? 0)} wraps=${String(hooks.summary.spanWraps ?? 0)} returns=${String(hooks.summary.spanReturns ?? 0)} dispatch=${String(hooks.summary.dispatch ?? "none")}`);
 
 	// Overlaps are resolved by span size: the widest span wins and everything
 	// nested inside it is dropped. A template wrapper therefore beats the
@@ -2564,6 +2625,7 @@ const assemblePlan = (code: string, dict: Record<string, string>, scan: ScanOutc
 	// hit and gets dropped.
 	const allOps: PlanOp[] = [
 		...anchorOps,
+		...hookOps,
 		...ops.map(o => ({ start: o.start, end: o.end, wrap: (o.key === "<block>" ? FN_BLOCK : FN) as string | null, kind: "literal" as const })),
 		...rescuedOps.map(o => ({ start: o.start, end: o.end, wrap: FN as string | null, kind: "literal" as const })),
 		...tmplOps.map(o => ({ start: o.start, end: o.end, wrap: FN_FRAG as string | null, kind: "template" as const })),
@@ -2577,16 +2639,23 @@ const assemblePlan = (code: string, dict: Record<string, string>, scan: ScanOutc
 	];
 	allOps.sort((a, b) => a.start - b.start || b.end - a.end);
 	const kept: typeof allOps = [];
+	const highPriority = (kind: PlanOp["kind"]): boolean => kind === "anchor" || kind === "hook";
 	for (const op of allOps) {
 		// Only the last accepted span can overlap the next sorted span.
 		const clash = kept.at(-1);
 		if (clash && op.start < clash.end && clash.start < op.end) {
-			if (op.kind === "anchor") {
+			if (highPriority(op.kind) && highPriority(clash.kind)) {
 				// should be impossible: anchors are checked for internal overlap below
-				throw new Error(`anchor overlap: ${op.name} vs ${clash.kind} @${op.start}`);
+				throw new Error(`${op.kind} overlap: ${op.name} vs ${clash.kind} ${clash.name ?? ""} @${op.start}`);
 			}
-			if (clash.kind === "anchor") {
+			if (highPriority(clash.kind)) {
 				console.warn(`overlap resolved: dropped ${op.kind} @${op.start}..${op.end} (anchor ${clash.name})`);
+				continue;
+			}
+			if (highPriority(op.kind)) {
+				console.warn(`overlap resolved: dropped ${clash.kind} @${clash.start}..${clash.end} (${op.kind} ${op.name})`);
+				kept.pop();
+				kept.push(op);
 				continue;
 			}
 			// equal spans: the literal rewrite carries the exact translation
@@ -2612,6 +2681,8 @@ const assemblePlan = (code: string, dict: Record<string, string>, scan: ScanOutc
 		keys: verdicts.filter(v => v.translate.length > 0).map(v => ({ key: v.key, zh: v.zh, occ: v.translate.length, reason: v.reason })),
 		blocks: blocks.map(b => ({ start: b.start, end: b.end, hits: b.hits, lines: b.lines })),
 		anchors: anchorOps.map(a => ({ name: a.name, start: a.start, len: a.end - a.start, adapted: a.adapted ?? null, replace: a.replace })),
+		renderHooks: hookMarkers,
+		renderHookSummary: hooks.summary,
 		obsoleteAnchors,
 		rescuedAnchors,
 		rescuedKeys: [...rescuedKeys],
@@ -2705,7 +2776,7 @@ const renderPatch = (code: string, dict: Record<string, string>, plan: PatchPlan
 	for (const op of kept) {
 		parts.push(code.slice(cursor, op.start));
 		const src = code.slice(op.start, op.end);
-		if (op.kind === "anchor") {
+		if (op.kind === "anchor" || op.kind === "hook") {
 			parts.push(op.replace as string);
 		} else if (op.wrap === null) {
 			parts.push(src);
@@ -2759,6 +2830,9 @@ const renderPatch = (code: string, dict: Record<string, string>, plan: PatchPlan
 		console.log(`whole-template helpers unrolled to per-piece lookups: ${unrolled}`);
 	}
 	console.log(`template pieces baked: ${bakedCount.derived} derived`);
+	const uiTemplates = buildUiTemplates(bakedFrags);
+	const contentKinds = JSON.stringify(Object.fromEntries(CONTENT_KINDS.map(k => [k, 1])));
+	const displayProps = JSON.stringify(Object.fromEntries(DISPLAY_PROPS.map(k => [k, 1])));
 	const runtime =
 		`var ${FLAG_VAR}=!(typeof process!=="undefined"&&process.env&&process.env.OMP_ZH==="0");\n` +
 		`var ${DICT_VAR}=${JSON.stringify(bakedFrags)};\n` +
@@ -2786,7 +2860,37 @@ const renderPatch = (code: string, dict: Record<string, string>, plan: PatchPlan
 		// data (tool output, ids, paths); a substring pass over the finished
 		// string rewrites that data. Static pieces are baked into the table, so
 		// nothing else is needed.
-		`function ${FN_FRAG}(s){if(!${FLAG_VAR})return s;return Object.hasOwn(${DICT_VAR},s)?${DICT_VAR}[s]:s;}\n`;
+		`function ${FN_FRAG}(s){if(!${FLAG_VAR})return s;return Object.hasOwn(${DICT_VAR},s)?${DICT_VAR}[s]:s;}\n` +
+		// Render-time UI translation layer. Every TUI element renderer and the
+		// theme text primitives call this helper before layout, so dynamic
+		// labels, moved call sites and refactored components keep translating
+		// without per-version anchors. Content-bearing element subtrees raise
+		// the suppression depth and are returned untouched.
+		`var ${UI_TPL_VAR}=${JSON.stringify(uiTemplates)};\n` +
+		`var ${UI_CONTENT_VAR}=${contentKinds};\n` +
+		`var ${UI_PROPS_VAR}=${displayProps};\n` +
+		`var ${UI_DEPTH_VAR}=0;\n` +
+		`var ${UI_CACHE_VAR}=new Map();\n` +
+		`var ${UI_WRAP_CACHE_VAR}=new WeakMap();\n` +
+		`var __omp_i18n_ure=null;\n` +
+		`function __omp_i18n_ui_t(s){var tp=${UI_TPL_VAR};if(!tp||!tp.length||s.length>600)return;if(__omp_i18n_ure===null){__omp_i18n_ure=[];for(var i=0;i<tp.length;i++){try{__omp_i18n_ure.push(new RegExp(tp[i][0]));}catch(e){__omp_i18n_ure.push(null);}}}for(var i=0;i<tp.length;i++){var re=__omp_i18n_ure[i];if(!re)continue;var m=re.exec(s);if(!m)continue;var zh=tp[i][1],map=tp[i][2],g=m.groups||{},missing=!1;var out=zh.replace(/\\{\\{([A-Za-z0-9_]+)\\}\\}/g,function(_,n){var gn=map[n];if(gn&&g[gn]!==void 0)return g[gn];missing=!0;return "";});if(!missing&&out!==s)return out;}return;}\n` +
+		`function ${FN_UI}(s){if(!${FLAG_VAR}||${UI_DEPTH_VAR}>0||typeof s!=="string"||s==="")return s;var c=${UI_CACHE_VAR}.get(s);if(c!==void 0)return c;var r;if(Object.hasOwn(${DICT_VAR},s))r=${DICT_VAR}[s];else{var m=/^(\\s*)([\\s\\S]*?)(\\s*)$/.exec(s),core=m?m[2]:"",lead=m?m[1]:"",tail=m?m[3]:"";if(core!==s&&Object.hasOwn(${DICT_VAR},core))r=lead+${DICT_VAR}[core]+tail;else{var t=__omp_i18n_ui_t(s);if(t!==void 0)r=t;}}if(r===void 0)r=s;if(${UI_CACHE_VAR}.size>4096)${UI_CACHE_VAR}.clear();${UI_CACHE_VAR}.set(s,r);return r;}\n` +
+		`function __omp_i18n_uv(v){if(typeof v==="string")return ${FN_UI}(v);if(Array.isArray(v)){var out=null;for(var i=0;i<v.length;i++){var nv=__omp_i18n_uv(v[i]);if(nv!==v[i]){if(!out)out=v.slice();out[i]=nv;}}return out||v;}if(v&&typeof v==="object"&&typeof v.t==="string"&&typeof v.type!=="string"&&v.kind===void 0&&v.props===void 0&&v.children===void 0){var nt=${FN_UI}(v.t);if(nt===v.t)return v;return Object.assign({},v,{t:nt});}return v;}\n` +
+		`function __omp_i18n_up(p,skip){if(!p||typeof p!=="object")return p;var d=${UI_DEPTH_VAR};${UI_DEPTH_VAR}=0;try{var out=null;for(var k in p){if(k===skip||!Object.hasOwn(${UI_PROPS_VAR},k))continue;var v=p[k],nv=__omp_i18n_uv(v);if(nv!==v){if(!out)out=Object.assign({},p);out[k]=nv;}}return out||p;}finally{${UI_DEPTH_VAR}=d;}}\n` +
+		`function __omp_i18n_ucall(fn,node,ctx){var kind=node&&node.kind,content=!!(kind&&${UI_CONTENT_VAR}[kind]),skip=content&&(kind==="input"||kind==="editor")?"text":null;if(content)${UI_DEPTH_VAR}++;try{if(node&&typeof node.props==="function"&&(!content||skip)){var orig=node.props,ok=!0;try{node.props=function(){return __omp_i18n_up(orig.call(node),skip);};}catch(e){ok=!1;}if(ok){try{return fn(node,ctx);}finally{try{node.props=orig;}catch(e){}}}}return fn(node,ctx);}finally{if(content)${UI_DEPTH_VAR}--;}}\n` +
+		`function ${FN_RENDER}(node,fn){if(typeof fn!=="function")return fn;var w=${UI_WRAP_CACHE_VAR}.get(fn);if(!w){w=function(e,t){return __omp_i18n_ucall(fn,e,t);};${UI_WRAP_CACHE_VAR}.set(fn,w);}return w;}\n` +
+		// CLI output layer (non-TUI help/errors): exact/template lookup plus a
+		// longest-phrase fallback over dictionary fragments. Disabled once the
+		// TUI activates raw mode / alternate screen so rendered frames are never
+		// touched; assistant/tool stdout is untouched because stdout translation
+		// only runs for help/usage invocations, and stderr only for errors.
+		`var __omp_ui_tui=0,__omp_ui_fg=null;\n` +
+		`function __omp_ui_fraginit(){var ents=[];for(var k in ${DICT_VAR}){if(k.length>=6&&k.indexOf("{")<0&&/[\\s]/.test(k)&&Object.hasOwn(${DICT_VAR},k))ents.push([k,${DICT_VAR}[k]]);}ents.sort(function(a,b){return b[0].length-a[0].length;});var pref=new Map();for(var i=0;i<ents.length;i++){var p=ents[i][0].slice(0,6),l=pref.get(p);if(!l){l=[];pref.set(p,l);}l.push(i);}__omp_ui_fg={e:ents,p:pref};}\n` +
+		`function __omp_ui_frag(text){if(!text||text.length>600)return text;if(!__omp_ui_fg)__omp_ui_fraginit();var s=text,ents=__omp_ui_fg.e,pref=__omp_ui_fg.p,next=0;while(next<ents.length){var best=ents.length;for(var pos=0;pos<=s.length-6;pos++){var cand=pref.get(s.slice(pos,pos+6));if(!cand)continue;for(var j=0;j<cand.length;j++){var ix=cand[j];if(ix>=best)break;if(ix>=next&&s.startsWith(ents[ix][0],pos))best=ix;}}if(best===ents.length)break;next=best+1;var en=ents[best][0],zh=ents[best][1],out="",from=0,at=s.indexOf(en);while(at!==-1){var gb=at>0&&/[A-Za-z0-9_]/.test(s[at-1]),ga=at+en.length<s.length&&/[A-Za-z0-9_]/.test(s[at+en.length]);out+=s.slice(from,at)+(gb||ga?en:zh);from=at+en.length;at=s.indexOf(en,from);}s=out+s.slice(from);}return s;}\n` +
+		`function __omp_ui_ucl(line){if(!line||line.indexOf("\\x1b")>=0)return line;var m=/^(\\s*)([\\s\\S]*?)(\\s*)$/.exec(line);if(!m)return line;var core=m[2];if(!core)return line;var tr=${FN_UI}(core);if(tr===core)tr=__omp_ui_frag(core);if(tr===core){var c=core.match(/^(\\s*\\S.*?\\s{2,}(?:-\\s+)?)(.+)$/);if(c){var d=${FN_UI}(c[2]);if(d===c[2])d=__omp_ui_frag(c[2]);if(d!==c[2])tr=c[1]+d;}}if(tr===core)return line;return m[1]+tr+m[3];}\n` +
+		`function __omp_ui_uct(s){if(!${FLAG_VAR}||typeof s!=="string"||!s||s.length>200000)return s;var lines=s.split("\\n"),changed=!1;for(var i=0;i<lines.length;i++){var line=lines[i];if(!line)continue;var tr=__omp_ui_ucl(line);if(tr!==line){lines[i]=tr;changed=!0;}}return changed?lines.join("\\n"):s;}\n` +
+		`function __omp_ui_helpish(){var a=(typeof process!=="undefined"&&process.argv)||[];if(a.length<=2)return !(process.stdout&&process.stdout.isTTY);for(var i=2;i<a.length;i++){var s=String(a[i]);if(s==="--help"||s==="-h"||s==="help")return !0;}return !1;}\n` +
+		`(function(){if(typeof process==="undefined"||!${FLAG_VAR})return;try{var q=process.stdin;if(q&&typeof q.setRawMode==="function"){var raw=q.setRawMode;q.setRawMode=function(v){if(v)__omp_ui_tui=1;return raw.call(q,v);};}var wrap=function(stream,always){if(!stream||typeof stream.write!=="function")return;var orig=stream.write;stream.write=function(chunk,enc,cb){if(!__omp_ui_tui&&typeof chunk==="string"){if(chunk.indexOf("\\x1b[?2004h")>=0||chunk.indexOf("\\x1b[?1049h")>=0)__omp_ui_tui=1;else if(always||__omp_ui_helpish()){var tr=__omp_ui_uct(chunk);if(tr!==chunk)chunk=tr;}}return orig.call(stream,chunk,enc,cb);};};wrap(process.stdout,!1);wrap(process.stderr,!0);}catch(e){}})();\n`;
 
 	const anchor = out.startsWith("#!") ? out.indexOf("\n") + 1 : 0;
 	out = out.slice(0, anchor) + runtime + out.slice(anchor);
@@ -2799,7 +2903,7 @@ const planPath = (hash: string) => path.join(WORK, "plans", `${hash}.json.gz`);
 // A shipped plan is usable only for the exact original, rules and dictionary
 // that passed verification. Replaying it must reproduce the entire output.
 const planSignature = async (dict: Record<string, string>) => {
-	const sources = ["patch.ts", "tools/fast-ast.ts", "tools/classifier.ts", "tools/semantic-anchor.ts", "tools/patch-templates.ts", "tools/sql-guard.ts", "tools/loose-anchor.ts", "tools/anchor-worker.ts", "tools/audit.mjs"];
+	const sources = ["patch.ts", "tools/fast-ast.ts", "tools/classifier.ts", "tools/semantic-anchor.ts", "tools/patch-templates.ts", "tools/sql-guard.ts", "tools/loose-anchor.ts", "tools/anchor-worker.ts", "tools/render-hooks.ts", "tools/audit.mjs"];
 	const hashes = await Promise.all(
 		sources.map(async file => sha256((await Bun.file(path.join(WORK, file)).text()).replace(/\r\n/g, "\n"))),
 	);
@@ -3020,17 +3124,20 @@ const verify = async (bundle?: string, metadata?: PatchPlan["metadata"], baseDic
 	let appliedAnchors: { name: string; replace: string }[] | null = null;
 	let obsoleteAnchors: string[] = [];
 	let rescuedAnchors: string[] = [];
+	let renderHooksMeta: { name?: string; marker?: string }[] | null = null;
 	try {
 		const manifest = metadata ?? await Bun.file(path.join(WORK, "manifest.json")).json() as {
 			anchors?: { name?: string; replace?: string }[];
 			obsoleteAnchors?: string[];
 			rescuedAnchors?: string[];
+			renderHooks?: { name?: string; marker?: string }[];
 		};
 		if (Array.isArray(manifest.anchors) && manifest.anchors.every(a => typeof a.replace === "string")) {
 			appliedAnchors = manifest.anchors.map(a => ({ name: a.name ?? "?", replace: a.replace as string }));
 		}
 		if (Array.isArray(manifest.obsoleteAnchors)) obsoleteAnchors = manifest.obsoleteAnchors;
 		if (Array.isArray(manifest.rescuedAnchors)) rescuedAnchors = manifest.rescuedAnchors;
+		if (Array.isArray(manifest.renderHooks)) renderHooksMeta = manifest.renderHooks;
 	} catch { /* no manifest: fall back to the literal templates */ }
 	for (const patch of ANCHOR_PATCHES) {
 		if (obsoleteAnchors.includes(patch.name) || rescuedAnchors.includes(patch.name)) { anchorsOk++; continue; }
@@ -3059,6 +3166,20 @@ const verify = async (bundle?: string, metadata?: PatchPlan["metadata"], baseDic
 		else anchorMisses.push(patch.name);
 	}
 	for (const miss of anchorMisses) problems.push(`anchor not applied: ${miss}`);
+	const hookMeta = (metadata as { renderHooks?: { name?: string; marker?: string }[] } | undefined)?.renderHooks ?? renderHooksMeta;
+	let renderHooksOk = 0;
+	const renderHookMisses: string[] = [];
+	if (hookMeta) {
+		for (const hook of hookMeta) {
+			if (typeof hook.marker === "string" && hook.marker.length > 0 && code.includes(hook.marker)) renderHooksOk++;
+			else renderHookMisses.push(hook.name ?? "render hook");
+		}
+		for (const miss of renderHookMisses) problems.push(`render hook not applied: ${miss}`);
+		if (hookMeta.length > 0) {
+			if (!code.includes(`function ${FN_UI}(`)) problems.push("runtime UI translation helper missing");
+			if (!code.includes(`function ${FN_RENDER}(`)) problems.push("runtime renderer wrapper missing");
+		}
+	}
 	const valSites = findOccurrences(code, `${FN_VR}(`).filter(at => at > prologueEnd).length;
 	const vlmSites = findOccurrences(code, `${FN_VLM}(`).filter(at => at > prologueEnd).length;
 	const valDef = code.includes(`function ${FN_VR}(`) && code.includes(`function ${FN_VLM}(`);
@@ -3092,6 +3213,7 @@ const verify = async (bundle?: string, metadata?: PatchPlan["metadata"], baseDic
 	for (const start of stray) problems.push(`CJK outside helper @${start}: ${code.slice(start, start + 60)}`);
 	console.log(`helper calls: ${callArgs} | block calls: ${blockArgs} | stray CJK literals: ${strayCjk} | bad args: ${badCallArg} | glued identifiers: ${glued}`);
 	console.log(`anchors: ${anchorsOk}/${ANCHOR_PATCHES.length} applied | value sites: cell=${valSites}, labels=${vlmSites} | def: ${valDef}, table: ${valVar}`);
+	if (hookMeta) console.log(`render hooks: ${renderHooksOk}/${hookMeta.length} marker(s) in place`);
 	console.log(`flag var present: ${code.includes(`var ${FLAG_VAR}=`)} | dict var present: ${code.includes(`var ${DICT_VAR}=`)}`);
 	if ((valSites > 0 || vlmSites > 0) && !(valDef && valVar)) problems.push(`value helper used but not defined (def=${valDef}, table=${valVar})`);
 	if (problems.length) {
