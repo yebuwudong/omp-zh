@@ -1615,8 +1615,15 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 		find: 'case"submenu":return{...s,currentValue:this.#P(e.path,t),submenu:',
 		replace: `case"submenu":return{...s,currentValue:this.#P(e.path,t),valueLabels:${FN_VLM}(e.options),submenu:`,
 		// v19.2.0: 行构造器 M() 改成 {...gt,shown:...}，选项表来自 x(ue)。
-		alts: [{ find: 'case"submenu":return{...gt,shown:R(ue.path,Me)};',
-		  replace: `case"submenu":return{...gt,currentValue:String(Me??""),valueLabels:${FN_VLM}(x(ue)),shown:R(ue.path,Me)};` }],
+		// v19.8.14: 选项表由 submenuOptions(oe) 提供；x() 已不存在，精确匹配优先走这里。
+		alts: [
+		  { find: 'case"submenu":return{...Ve,shown:submenuValue(oe.path,Be)};',
+		    replace: `case"submenu":return{...Ve,valueLabels:${FN_VLM}(submenuOptions(oe)),shown:submenuValue(oe.path,Be)};` },
+		  // Older spelling (v19.2-v19.8.11). The guard keeps a future refactor from
+		  // matching this loose spelling while no `x` helper exists in scope.
+		  { find: 'case"submenu":return{...gt,shown:R(ue.path,Me)};',
+		    replace: `case"submenu":return{...gt,currentValue:String(Me??""),valueLabels:${FN_VLM}(typeof x==="function"?x(ue):(ue.options??[])),shown:R(ue.path,Me)};` },
+		],
 	},
 	{
 		name: "settings row value cell",

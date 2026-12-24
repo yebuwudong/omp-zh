@@ -9,6 +9,7 @@
 
 ## omp 19.8.14 — 2026-12-25
 
+- **修复打开设置面板闪退**：19.8.14 将 `toItem` 的 submenu 改为 `submenuValue` 形态后，`settings row value labels (submenu)` 的旧宽松锚点误匹配并注入了已不存在的 `x(oe)`，导致 `ReferenceError: x is not defined`。新增 19.8.14 精确锚点（用 `submenuOptions(oe)` 生成 `valueLabels`），旧 alt 加 `typeof x === "function"` 守卫与 `oe.options` 回退。
 - **自动监听重试加固**：官方二进制可能先于 npm 包发布（本次 19.8.14 即因 `No version matching "19.8.14"` 失败）。监听器由原来的 3 次短重试（2/4/6 秒）改为指数退避 **5s → 15s → 30s → 60s → 120s → 300s → 600s**（最多 7 次，约 19 分钟，仅针对 npm 未发布/网络类可恢复错误；非可恢复错误立即停止重试）。监听本身仍是 systemd `.path` / `fs.watch` 事件驱动，成功后不轮询，失败重试过程写入 `watch/watch.log`。
 - 补齐 19.8.14 新增 14 条文案（auth-broker / auth-gateway / plugin / usage 帮助注释、hotkeys 旁注与 `acpDescription`、text-tools 与 dose 命令描述）。
 - 渲染层自动退役随上游改写的 `setup progress` 锚点，补丁与 100/100 校验正常完成。
