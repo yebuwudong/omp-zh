@@ -209,17 +209,21 @@ function listen(once: boolean) {
 		} catch (error) {
 			appendFileSync(log, `\n${new Date().toISOString()} ${error}\n`);
 			failures++;
-			const retry = RETRY_MS[Math.min(failures - 1, RETRY_MS.length - 1)];
-			if (once) {
-				if (failures <= RETRY_MS.length) {
-					appendFileSync(log, `\n${new Date().toISOString()} retry ${failures} in ${retry / 1000}s\n`);
-					schedule(retry);
-				} else {
-					process.exitCode = 1;
-				}
-			} else {
-				appendFileSync(log, `\n${new Date().toISOString()} retry ${failures} in ${retry / 1000}s\n`);
+			let output = "";
+			try { output = readFileSync(log, "utf8"); } catch { /* log not readable */ }
+			// Only retry errors that a later npm publish / network recovery can
+			// fix. Permanent failures (verification, parse, code) must not turn
+			// the watcher into a polling loop: stay event-driven and wait for the
+			// next omp file change.
+			const transient = /No version matching|failed to fetch|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EACCES|Failed to connect|proxy/i.test(output);
+			if (transient && failures <= RETRY_MS.length) {
+				const retry = RETRY_MS[failures - 1];
+				appendFileSync(log, `\n${new Date().toISOString()} retry ${failures}/${RETRY_MS.length} in ${retry / 1000}s\n`);
 				schedule(retry);
+			} else {
+				appendFileSync(log, `\n${new Date().toISOString()} ${transient ? "retry limit reached" : "non-transient failure"}; waiting for next omp change\n`);
+				failures = 0;
+				if (once) process.exitCode = 1;
 			}
 		} finally {
 			active = undefined;
