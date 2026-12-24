@@ -1514,6 +1514,11 @@ const ANCHOR_PATCHES: readonly AnchorPatch[] = [
 	{ name: "settings panel title", find: 'oi(e,"Settings")', replace: `oi(e,${FN}("Settings"))`,
 	  // v19.8.9: 标题并入模态返回对象的 title 字段，不再经 oi() 调用。
 	  alts: [{ find: 'return{title:"Settings",values:', replace: `return{title:${FN}("Settings"),values:` }] },
+	// Settings footer builds the close hint with a bare template (too short for
+	// the generic template pass): `c = `${key} to close``.
+	{ name: "settings footer close hint",
+	  find: 'c=`${i} to close`',
+	  replace: `c=${FN_FRAG}(\`\${i} to close\`)` },
 	{ name: "btw history title", find: 'oi(e,"BTW history")', replace: `oi(e,${FN}("BTW history"))` },
 	// two render paths of the same panel share the literal
 	{ name: "agent hub title", find: 'oi(e,"Agent Hub")', replace: `oi(e,${FN}("Agent Hub"))`, all: true },

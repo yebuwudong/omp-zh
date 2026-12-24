@@ -9,6 +9,7 @@
 
 ## omp 19.8.14 — 2026-12-25
 
+- **补齐 118 条 UI 文案译文**：覆盖设置项说明（语音/实时模型、思考标题、图片与音频淘汰步长、模型指令、旁注与引导行为等）、会话/循环/语音状态与校验错误提示、设置面板动态键位提示（新增 `` `${key} to close` `` 锚点，底部提示不再残留 `to close`）。`tools/extract-gaps.ts` 未译显示串由 319 降至 201（余下为品牌、主题名、模型名、命令示例等有意保留项）。
 - **修复打开设置面板闪退**：19.8.14 将 `toItem` 的 submenu 改为 `submenuValue` 形态后，`settings row value labels (submenu)` 的旧宽松锚点误匹配并注入了已不存在的 `x(oe)`，导致 `ReferenceError: x is not defined`。新增 19.8.14 精确锚点（用 `submenuOptions(oe)` 生成 `valueLabels`），旧 alt 加 `typeof x === "function"` 守卫与 `oe.options` 回退。
 - **自动监听重试加固**：官方二进制可能先于 npm 包发布（本次 19.8.14 即因 `No version matching "19.8.14"` 失败）。监听器由原来的 3 次短重试（2/4/6 秒）改为指数退避 **5s → 15s → 30s → 60s → 120s → 300s → 600s**（最多 7 次，约 19 分钟，仅针对 npm 未发布/网络类可恢复错误；非可恢复错误立即停止重试）。监听本身仍是 systemd `.path` / `fs.watch` 事件驱动，成功后不轮询，失败重试过程写入 `watch/watch.log`。
 - 补齐 19.8.14 新增 14 条文案（auth-broker / auth-gateway / plugin / usage 帮助注释、hotkeys 旁注与 `acpDescription`、text-tools 与 dose 命令描述）。
