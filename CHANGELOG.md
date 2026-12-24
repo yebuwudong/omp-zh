@@ -7,6 +7,15 @@
 
 ---
 
+## omp 19.8.14 — 2026-12-25
+
+- **自动监听重试加固**：官方二进制可能先于 npm 包发布（本次 19.8.14 即因 `No version matching "19.8.14"` 失败）。监听器由原来的 3 次短重试（2/4/6 秒）改为指数退避 **5s → 15s → 30s → 60s → 120s → 300s → 600s**；常驻模式持续重试，`--once` 模式覆盖约 19 分钟后才报错，重试过程写入 `watch/watch.log`。
+- 补齐 19.8.14 新增 14 条文案（auth-broker / auth-gateway / plugin / usage 帮助注释、hotkeys 旁注与 `acpDescription`、text-tools 与 dose 命令描述）。
+- 渲染层自动退役随上游改写的 `setup progress` 锚点，补丁与 100/100 校验正常完成。
+- 新增 `omp 19.8.14` 补丁位置缓存。
+
+---
+
 ## omp 19.8.9 — 2026-12-22
 
 - **通用渲染层翻译（面向未来未知改动）**：新增 [tools/render-hooks.ts](tools/render-hooks.ts)，按 AST 结构自动定位 TUI 渲染内核的三类语义入口——主题 `fg/fgResolved/bg/bgFill/palette/style` 文本方法、`{s,t}` span 序列化循环、元素渲染分发函数——在布局前即时翻译动态标签、标题、拼接文案；不再为每个界面单独补锚点。

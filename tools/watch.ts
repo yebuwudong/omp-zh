@@ -130,6 +130,10 @@ function listen(once: boolean) {
 	let running = false;
 	let last = "";
 	let failures = 0;
+	// Official omp binaries can land before the matching npm package by up to
+	// many minutes. Retry with backoff instead of giving up after 12s (older
+	// behavior left the UI English until the next unrelated omp file change).
+	const RETRY_MS = [5000, 15000, 30000, 60000, 120000, 300000, 600000];
 	function schedule(delay = 1200) {
 		clearTimeout(timer);
 		timer = setTimeout(check, delay);
@@ -204,8 +208,19 @@ function listen(once: boolean) {
 			if (last !== after) schedule();
 		} catch (error) {
 			appendFileSync(log, `\n${new Date().toISOString()} ${error}\n`);
-			if (++failures <= 3) schedule(2000 * failures);
-			else if (once) process.exitCode = 1;
+			failures++;
+			const retry = RETRY_MS[Math.min(failures - 1, RETRY_MS.length - 1)];
+			if (once) {
+				if (failures <= RETRY_MS.length) {
+					appendFileSync(log, `\n${new Date().toISOString()} retry ${failures} in ${retry / 1000}s\n`);
+					schedule(retry);
+				} else {
+					process.exitCode = 1;
+				}
+			} else {
+				appendFileSync(log, `\n${new Date().toISOString()} retry ${failures} in ${retry / 1000}s\n`);
+				schedule(retry);
+			}
 		} finally {
 			active = undefined;
 			running = false;

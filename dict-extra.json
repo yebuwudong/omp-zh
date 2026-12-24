@@ -8733,5 +8733,19 @@
   "Sarvam Token Factory models": "Sarvam Token Factory 模型",
   "Minimize / expand the latest aside or /btw note": "最小化 / 展开最新的旁注或 /btw 备注",
   "Toggle loop mode: re-send the next prompt after every yield, bounded by a count or duration or gated by a --while/--until command. Abort pauses the loop; /loop off ends it.": "切换循环模式：每次让出后重新发送下一条提示词，可由次数或时长限制，或通过 --while/--until 命令设限。中止会暂停循环；/loop off 结束循环。",
-  "SARVAM_API_KEY             - Sarvam Token Factory models": "SARVAM_API_KEY             - Sarvam Token Factory 模型"
+  "SARVAM_API_KEY             - Sarvam Token Factory models": "SARVAM_API_KEY             - Sarvam Token Factory 模型",
+  "Load an extension file (serve/login/list; repeatable; not with --via)": "加载扩展文件（serve/login/list；可重复；不能与 --via 同用）",
+  "Disable extension discovery (serve/login/list); explicit -e paths still load": "禁用扩展发现（serve/login/list）；显式 -e 路径仍会加载",
+  "# Serve without loading installed or project extensions": "# 在不加载已安装或项目扩展的情况下提供服务",
+  "Load an extension file (serve; repeatable)": "加载扩展文件（serve；可重复）",
+  "Disable extension discovery (serve); explicit -e paths still load": "禁用扩展发现（serve）；显式 -e 路径仍会加载",
+  "Import and initialize enabled plugins' extensions during doctor (executes plugin code)": "在 doctor 期间导入并初始化已启用插件的扩展（会执行插件代码）",
+  "# Saved Codex, Claude and omp pass rate-limit resets per account: credential ids, each reset's id, and what each Claude reset clears": "# 各账户已保存的 Codex、Claude 与 omp 限流重置：凭据 ID、每次重置的 ID，以及每条 Claude 重置可清除的范围",
+  "# Spend exactly the named reset (required when an account holds resets that clear different limits)": "# 精确消耗指定的重置（当账户持有可清除不同限制的重置时必须指定）",
+  "Run /login alibaba-token-plan again with the complete Cookie value.": "使用完整的 Cookie 值重新运行 /login alibaba-token-plan。",
+  "Fold / expand the latest aside or /btw note": "折叠 / 展开最新的旁注或 /btw 备注",
+  "Fold the open aside (empty prompt, Steering Target: aside)": "折叠当前打开的旁注（空提示词，Steering Target: aside）",
+  "Allow tool calls written as text (dangerous)": "允许以文本形式写出的工具调用（危险）",
+  "Dangerously allow the current model to call tools by writing them as text (saved per model)": "危险：允许当前模型通过文本形式写出工具调用来调用工具（按模型保存）",
+  "Dose the model's neurons for this session, by preset or like L43N1087+0.2": "为本次会话给模型神经元加剂量，可按预设或类似 L43N1087+0.2 指定"
 }
